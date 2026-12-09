@@ -37,7 +37,9 @@ from binance_service import (
     async_create_limit_order,
     async_create_stop_market_qty_order,
     async_cancel_order,
+    async_cancel_algo_order,
     async_cancel_all_open_orders,
+    async_cancel_all_algo_open_orders,
 )
 from database import (
     save_protection,
@@ -94,6 +96,12 @@ def normalize_symbol(raw: str) -> str:
     if not s.endswith("USDT"):
         s += "USDT"
     return s
+
+
+async def _cancel_all_orders(symbol: str):
+    """Cancela tanto órdenes regulares como algo orders (cobertura STOP_MARKET)."""
+    await async_cancel_all_open_orders(symbol)
+    await async_cancel_all_algo_open_orders(symbol)
 
 
 # ─── Cálculo del plan de protección ──────────────────────────────────────────
@@ -238,12 +246,12 @@ async def place_protection(context, symbol: str, direction: str, entry_price: fl
         trigger = avg - risk_usd / total_qty if direction == "LONG" else avg + risk_usd / total_qty
         trigger = float(round_price(trigger, filters["tickSize"]))
 
-    # 3. Colocar cobertura STOP_MARKET
+    # 3. Colocar cobertura STOP_MARKET (algo order)
     prot_side = "SELL" if direction == "LONG" else "BUY"
     prot_pos_side = "SHORT" if direction == "LONG" else "LONG"
     try:
         res = await async_create_stop_market_qty_order(symbol, prot_side, prot_pos_side, trigger, total_qty, working_type)
-        protection_order_id = res["orderId"]
+        protection_order_id = res["algoId"]
     except Exception as e:
         for oid in recompra_ids:
             await async_cancel_order(symbol, oid)
@@ -345,7 +353,7 @@ async def monitor_protection(context, symbol: str, direction: str, chat_id,
                     continue  # la orden de entrada sigue pendiente
                 if state == "dead":
                     # entrada cancelada sin llenar
-                    await async_cancel_all_open_orders(symbol)
+                    await _cancel_all_orders(symbol)
                     mark_protection_status(symbol, "CLOSED")
                     await safe_send(
                         bot, chat_id,
@@ -355,7 +363,7 @@ async def monitor_protection(context, symbol: str, direction: str, chat_id,
                     return
                 # state == 'filled' sin posición → posición cerrada (si ya la vimos)
                 if saw_position:
-                    await async_cancel_all_open_orders(symbol)
+                    await _cancel_all_orders(symbol)
                     mark_protection_status(symbol, "CLOSED")
                     await safe_send(
                         bot, chat_id,
@@ -738,7 +746,7 @@ async def protegercancelar_command(update: Update, context: ContextTypes.DEFAULT
     if info and info["task"]:
         info["task"].cancel()
 
-    await async_cancel_all_open_orders(symbol)
+    await _cancel_all_orders(symbol)
     mark_protection_status(symbol, "CANCELED")
     await update.message.reply_text(
         f"🛑 Protección detenida para `{symbol}`. Recompras y cobertura pendientes canceladas.",

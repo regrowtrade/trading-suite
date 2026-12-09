@@ -171,7 +171,10 @@ def _sync_create_sl_market_order(symbol: str, side: str, pos_side: str, stop_pri
 def _sync_create_stop_market_qty_order(symbol: str, side: str, pos_side: str, stop_price: float, qty: float, working_type: str = "MARK_PRICE"):
     """
     Coloca una orden condicional STOP_MARKET que ABRE una posición contraria con una
-    cantidad específica (usado para la cobertura de protección). No usa closePosition.
+    cantidad específica (usado para la cobertura de protección).
+
+    Usa el endpoint de Algo Orders de Binance Futures (migración 2025-12): la respuesta
+    trae 'algoId' y la orden se gestiona con los endpoints de algo orders.
     """
     filters = binance_cache.get_filters(symbol)
     if not filters:
@@ -184,11 +187,26 @@ def _sync_create_stop_market_qty_order(symbol: str, side: str, pos_side: str, st
         "side": side,
         "positionSide": pos_side,
         "type": "STOP_MARKET",
-        "stopPrice": formatted_stop,
+        "algoType": "CONDITIONAL",
+        "triggerPrice": formatted_stop,
         "quantity": formatted_qty,
         "workingType": working_type,
     }
-    return binance_client.futures_create_order(**params)
+    return binance_client.futures_create_algo_order(**params)
+
+def _sync_cancel_algo_order(symbol: str, algo_id: int):
+    try:
+        return binance_client.futures_cancel_algo_order(symbol=symbol, algoId=algo_id)
+    except Exception as e:
+        logger.warning(f"Aviso cancelando orden algo {algo_id} en {symbol}: {e}")
+        return None
+
+def _sync_cancel_all_algo_open_orders(symbol: str):
+    try:
+        return binance_client.futures_cancel_all_algo_open_orders(symbol=symbol)
+    except Exception as e:
+        logger.warning(f"Aviso cancelando órdenes algo abiertas en {symbol}: {e}")
+        return None
 
 def _sync_cancel_order(symbol: str, order_id: int):
     try:
@@ -262,6 +280,12 @@ async def async_create_sl_market_order(symbol: str, side: str, pos_side: str, st
 
 async def async_create_stop_market_qty_order(symbol: str, side: str, pos_side: str, stop_price: float, qty: float, working_type: str = "MARK_PRICE"):
     return await asyncio.to_thread(_sync_create_stop_market_qty_order, symbol, side, pos_side, stop_price, qty, working_type)
+
+async def async_cancel_algo_order(symbol: str, algo_id: int):
+    return await asyncio.to_thread(_sync_cancel_algo_order, symbol, algo_id)
+
+async def async_cancel_all_algo_open_orders(symbol: str):
+    return await asyncio.to_thread(_sync_cancel_all_algo_open_orders, symbol)
 
 async def async_cancel_conflicting_sl_orders(symbol: str, pos_side: str):
     return await asyncio.to_thread(_sync_cancel_conflicting_sl_orders, symbol, pos_side)
