@@ -46,6 +46,39 @@ def init_db():
                 updated_at TEXT NOT NULL
             )
         """)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS protections (
+                symbol TEXT PRIMARY KEY,
+                chat_id INTEGER NOT NULL,
+                direction TEXT NOT NULL,
+                risk_pct REAL NOT NULL,
+                risk_usd REAL NOT NULL,
+                dist_pct REAL NOT NULL,
+                num_recompras INTEGER NOT NULL,
+                entry_price REAL NOT NULL,
+                entry_qty REAL NOT NULL,
+                total_qty REAL NOT NULL,
+                avg_price REAL NOT NULL,
+                trigger_price REAL NOT NULL,
+                entry_order_ids TEXT NOT NULL DEFAULT '[]',
+                recompra_order_ids TEXT NOT NULL,
+                protection_order_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'ACTIVE',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+        # Migración: agregar columna entry_order_ids si la tabla ya existía
+        try:
+            cursor.execute("ALTER TABLE protections ADD COLUMN entry_order_ids TEXT NOT NULL DEFAULT '[]'")
+        except sqlite3.OperationalError:
+            pass
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+        """)
         conn.commit()
     logger.info("Base de datos SQLite de persistencia inicializada correctamente.")
 
@@ -203,3 +236,114 @@ def get_active_tp_monitors() -> list[dict]:
         cursor = conn.cursor()
         cursor.execute("SELECT * FROM tp_monitors WHERE status='ACTIVE'")
         return [dict(r) for r in cursor.fetchall()]
+
+# ─── Persistencia de Protecciones (Cobertura de Protección) ───────────────────
+
+def save_protection(symbol: str, chat_id: int, direction: str, risk_pct: float, risk_usd: float,
+                    dist_pct: float, num_recompras: int, entry_price: float, entry_qty: float,
+                    total_qty: float, avg_price: float, trigger_price: float,
+                    entry_order_ids: list, recompra_order_ids: list, protection_order_id: int | None = None):
+    """Crea o actualiza una protección activa para un símbolo."""
+    now = datetime.now(timezone.utc).isoformat()
+    entry_json = json.dumps(entry_order_ids)
+    recompra_json = json.dumps(recompra_order_ids)
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO protections (
+                symbol, chat_id, direction, risk_pct, risk_usd, dist_pct, num_recompras,
+                entry_price, entry_qty, total_qty, avg_price, trigger_price,
+                entry_order_ids, recompra_order_ids, protection_order_id, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                chat_id=excluded.chat_id,
+                direction=excluded.direction,
+                risk_pct=excluded.risk_pct,
+                risk_usd=excluded.risk_usd,
+                dist_pct=excluded.dist_pct,
+                num_recompras=excluded.num_recompras,
+                entry_price=excluded.entry_price,
+                entry_qty=excluded.entry_qty,
+                total_qty=excluded.total_qty,
+                avg_price=excluded.avg_price,
+                trigger_price=excluded.trigger_price,
+                entry_order_ids=excluded.entry_order_ids,
+                recompra_order_ids=excluded.recompra_order_ids,
+                protection_order_id=excluded.protection_order_id,
+                status='ACTIVE',
+                updated_at=excluded.updated_at
+        """, (symbol, chat_id, direction, risk_pct, risk_usd, dist_pct, num_recompras,
+              entry_price, entry_qty, total_qty, avg_price, trigger_price,
+              entry_json, recompra_json, protection_order_id, now, now))
+        conn.commit()
+
+def update_protection_orders(symbol: str, protection_order_id=_UNSET, recompra_order_ids=_UNSET):
+    """Actualiza los IDs de la orden de protección y/o recompras."""
+    now = datetime.now(timezone.utc).isoformat()
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        if protection_order_id is not _UNSET and recompra_order_ids is not _UNSET:
+            cursor.execute("""
+                UPDATE protections SET protection_order_id=?, recompra_order_ids=?, updated_at=? WHERE symbol=?
+            """, (protection_order_id, json.dumps(recompra_order_ids), now, symbol))
+        elif protection_order_id is not _UNSET:
+            cursor.execute("""
+                UPDATE protections SET protection_order_id=?, updated_at=? WHERE symbol=?
+            """, (protection_order_id, now, symbol))
+        elif recompra_order_ids is not _UNSET:
+            cursor.execute("""
+                UPDATE protections SET recompra_order_ids=?, updated_at=? WHERE symbol=?
+            """, (json.dumps(recompra_order_ids), now, symbol))
+        conn.commit()
+
+def mark_protection_status(symbol: str, status: str):
+    """Actualiza el estado de la protección ('TRIGGERED', 'CLOSED', 'CANCELED')."""
+    now = datetime.now(timezone.utc).isoformat()
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("UPDATE protections SET status=?, updated_at=? WHERE symbol=?", (status, now, symbol))
+        conn.commit()
+
+def get_protection(symbol: str) -> dict | None:
+    """Recupera la protección para un símbolo."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM protections WHERE symbol=?", (symbol,))
+        row = cursor.fetchone()
+        if row:
+            d = dict(row)
+            d['recompra_order_ids'] = json.loads(d['recompra_order_ids'])
+            d['entry_order_ids'] = json.loads(d.get('entry_order_ids', '[]'))
+            return d
+        return None
+
+def get_active_protections() -> list[dict]:
+    """Recupera todas las protecciones ACTIVAS para restaurarlas tras reinicio."""
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM protections WHERE status='ACTIVE'")
+        result = []
+        for r in cursor.fetchall():
+            d = dict(r)
+            d['recompra_order_ids'] = json.loads(d['recompra_order_ids'])
+            d['entry_order_ids'] = json.loads(d.get('entry_order_ids', '[]'))
+            result.append(d)
+        return result
+
+# ─── Ajustes Persistentes (defaults configurables por Telegram) ───────────────
+
+def get_setting(key: str, default=None):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT value FROM settings WHERE key=?", (key,))
+        row = cursor.fetchone()
+        return row["value"] if row else default
+
+def set_setting(key: str, value):
+    with get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO settings (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """, (key, str(value)))
+        conn.commit()

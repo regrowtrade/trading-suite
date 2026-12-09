@@ -10,7 +10,7 @@ from telegram.ext import (
 )
 
 from config import TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID_ALERTAS, logger
-from database import init_db, get_active_hedges, get_active_tp_monitors
+from database import init_db, get_active_hedges, get_active_tp_monitors, get_active_protections
 from binance_service import binance_cache
 from bot_handlers import (
     start,
@@ -44,6 +44,15 @@ from auto_tp import (
     tpcancel_command,
 )
 from alerts import run_alerts
+from protection import (
+    build_protection_conversation_handler,
+    restore_protection_monitor,
+    protecciones_command,
+    protegercancelar_command,
+    config_command,
+    vigilante_command,
+    vigilante_task,
+)
 
 
 async def post_init(application: Application):
@@ -76,6 +85,18 @@ async def post_init(application: Application):
         logger.info(f"Reactivando {len(active_tps)} monitores TP desde SQLite...")
         for tp in active_tps:
             restore_tp_monitor(application, tp)
+
+    logger.info("Verificando protecciones activas en SQLite...")
+    active_prots = get_active_protections()
+    if not active_prots:
+        logger.info("No hay protecciones pendientes de restauración.")
+    else:
+        logger.info(f"Reactivando {len(active_prots)} protecciones desde SQLite...")
+        for p in active_prots:
+            restore_protection_monitor(application, p)
+
+    logger.info("Arrancando vigilante de protecciones automáticas...")
+    asyncio.create_task(vigilante_task(application))
 
     if TELEGRAM_CHAT_ID_ALERTAS:
         logger.info(f"Arrancando escáner de alertas hacia el canal {TELEGRAM_CHAT_ID_ALERTAS}...")
@@ -128,6 +149,13 @@ def main():
     app.add_handler(build_tp_conversation_handler())
     app.add_handler(CommandHandler("tpstatus", tpstatus_command))
     app.add_handler(CommandHandler("tpcancel", tpcancel_command))
+
+    # Módulo de Protección automática (cobertura de riesgo controlado)
+    app.add_handler(build_protection_conversation_handler())
+    app.add_handler(CommandHandler("protecciones", protecciones_command))
+    app.add_handler(CommandHandler("protegercancelar", protegercancelar_command))
+    app.add_handler(CommandHandler("config", config_command))
+    app.add_handler(CommandHandler("vigilante", vigilante_command))
 
     logger.info("Bot listo y escuchando en Telegram.")
 

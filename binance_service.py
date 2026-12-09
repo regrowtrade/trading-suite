@@ -168,6 +168,28 @@ def _sync_create_sl_market_order(symbol: str, side: str, pos_side: str, stop_pri
 
     return binance_client.futures_create_order(**params)
 
+def _sync_create_stop_market_qty_order(symbol: str, side: str, pos_side: str, stop_price: float, qty: float, working_type: str = "MARK_PRICE"):
+    """
+    Coloca una orden condicional STOP_MARKET que ABRE una posición contraria con una
+    cantidad específica (usado para la cobertura de protección). No usa closePosition.
+    """
+    filters = binance_cache.get_filters(symbol)
+    if not filters:
+        raise ValueError(f"Filtros no encontrados para {symbol}")
+
+    formatted_stop = round_price(stop_price, filters['tickSize'])
+    formatted_qty = round_quantity(qty, filters['stepSize'])
+    params = {
+        "symbol": symbol,
+        "side": side,
+        "positionSide": pos_side,
+        "type": "STOP_MARKET",
+        "stopPrice": formatted_stop,
+        "quantity": formatted_qty,
+        "workingType": working_type,
+    }
+    return binance_client.futures_create_order(**params)
+
 def _sync_cancel_order(symbol: str, order_id: int):
     try:
         return binance_client.futures_cancel_order(symbol=symbol, orderId=order_id)
@@ -181,6 +203,13 @@ def _sync_cancel_all_open_orders(symbol: str):
     except Exception as e:
         logger.warning(f"Aviso cancelando todas las órdenes abiertas en {symbol}: {e}")
         return None
+
+def _sync_get_all_open_orders() -> list:
+    try:
+        return binance_client.futures_get_open_orders()
+    except Exception as e:
+        logger.warning(f"Error consultando órdenes abiertas: {e}")
+        return []
 
 def _sync_close_all_positions(symbol: str):
     try:
@@ -201,6 +230,9 @@ async def async_get_wallet_balance() -> float:
 
 async def async_get_positions(symbol: str):
     return await asyncio.to_thread(_sync_get_positions, symbol)
+
+async def async_get_all_open_orders() -> list:
+    return await asyncio.to_thread(_sync_get_all_open_orders)
 
 async def async_get_all_active_positions() -> list[dict]:
     return await asyncio.to_thread(_sync_get_all_active_positions)
@@ -227,6 +259,9 @@ async def async_create_market_order(symbol: str, side: str, qty: float, pos_side
 
 async def async_create_sl_market_order(symbol: str, side: str, pos_side: str, stop_price: float):
     return await asyncio.to_thread(_sync_create_sl_market_order, symbol, side, pos_side, stop_price)
+
+async def async_create_stop_market_qty_order(symbol: str, side: str, pos_side: str, stop_price: float, qty: float, working_type: str = "MARK_PRICE"):
+    return await asyncio.to_thread(_sync_create_stop_market_qty_order, symbol, side, pos_side, stop_price, qty, working_type)
 
 async def async_cancel_conflicting_sl_orders(symbol: str, pos_side: str):
     return await asyncio.to_thread(_sync_cancel_conflicting_sl_orders, symbol, pos_side)
