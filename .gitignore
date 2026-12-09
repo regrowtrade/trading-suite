@@ -1,0 +1,13 @@
+# Secrets
+.env
+
+# Bases de datos y logs
+*.db
+*.db-journal
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+myenv/
