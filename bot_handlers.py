@@ -333,7 +333,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = (
         "📖 **Manual de Operación y Protección**\n\n"
         "1. **Protección de cuenta (`/proteger`)**:\n"
-        "   - Detecta tu posición y coloca una cobertura STOP_MARKET de riesgo controlado.\n"
+        "   - Detecta tu posición y coloca una cobertura `STOP_MARKET` de riesgo controlado.\n"
         "   - Puede añadir 0, 1 o 2 recompras LIMIT a una distancia % configurable.\n"
         "   - Al activarse, tu pérdida queda congelada y gestionas el desmonte con `/cobertura`.\n\n"
         "2. **Desmonte de Cobertura (`/cobertura`)**:\n"
@@ -350,9 +350,13 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "   - La detección y colocación tienen latencia; el precio de ejecución no está garantizado.\n\n"
         "5. **Persistencia contra caídas**:\n"
         "   - El estado se almacena en SQLite. Tras un reinicio se reanudan las coberturas, TP y protecciones activas; "
-        "las pausadas mediante /apagar no se reanudan automáticamente."
+        "las pausadas mediante /apagar no se reanudan automáticamente.\n\n"
+        "6. **Aviso de conexión con Binance**:\n"
+        "   - Si Binance deja de aceptar la clave del bot (VPN desconectada, IP no autorizada o sin red), "
+        "el bot te avisa por este chat.\n"
+        "   - También te avisa cuando vuelve a tener acceso."
     )
-    await update.message.reply_text(msg, parse_mode="Markdown")
+    await safe_send(update.get_bot(), update.effective_chat.id, msg, parse_mode="Markdown")
 
 async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await auth_filter(update): return

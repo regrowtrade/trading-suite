@@ -10,6 +10,10 @@ logging.basicConfig(
 )
 logger = logging.getLogger("trading_suite")
 
+# httpx registra cada petición con su URL completa, que incluye el token del bot.
+# Se limita a avisos y errores para no dejar el token en los registros.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
 load_dotenv()
 
 # Variables de Entorno
@@ -29,5 +33,7 @@ if not TELEGRAM_CHAT_ID_ALERTAS:
     logger.warning("TELEGRAM_CHAT_ID_ALERTAS no configurado: el escáner de alertas de mercado quedará desactivado.")
 
 # Cliente Central de Binance
+# ping=False: este módulo se importa al arrancar el servicio, que en el encendido
+# del equipo puede ejecutarse antes de que la red esté disponible.
 binance_client = Client(BINANCE_API_KEY, BINANCE_SECRET_KEY, tld='com',
-                        requests_params={"timeout": 10})
+                        requests_params={"timeout": 10}, ping=False)

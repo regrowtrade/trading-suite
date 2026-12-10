@@ -1,5 +1,6 @@
 import signal
 import asyncio
+import time
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -53,6 +54,37 @@ from protection import (
     vigilante_command,
     vigilante_task,
 )
+from binance_watchdog import watchdog_task
+
+# Tareas de segundo plano lanzadas en post_init; se cancelan al detener la aplicación
+BACKGROUND_TASKS = []
+
+
+def _spawn(coro) -> None:
+    """Lanza una tarea de segundo plano conservando su referencia."""
+    BACKGROUND_TASKS.append(asyncio.create_task(coro))
+
+
+def preload_binance_filters(max_wait: float = 60.0, delay: float = 5.0) -> None:
+    """
+    Precarga los filtros de símbolos esperando a que la red esté disponible.
+
+    Al encender el equipo el servicio arranca antes de que haya red. En vez de
+    fallar, reintenta durante max_wait segundos. Si Binance sigue sin responder,
+    el bot arranca igual (los filtros se recargan al usarse) y el vigilante de
+    conexión avisa por Telegram.
+    """
+    deadline = time.monotonic() + max_wait
+    while True:
+        try:
+            binance_cache.refresh()
+            return
+        except Exception as e:
+            logger.warning(f"Binance aún no responde ({str(e)[:120]}). Reintento en {delay:.0f} s...")
+            if time.monotonic() >= deadline:
+                logger.error("No se pudieron cargar los filtros de Binance: se arranca sin caché.")
+                return
+            time.sleep(delay)
 
 
 async def post_init(application: Application):
@@ -96,13 +128,25 @@ async def post_init(application: Application):
             restore_protection_monitor(application, p)
 
     logger.info("Arrancando vigilante de protecciones automáticas...")
-    asyncio.create_task(vigilante_task(application))
+    _spawn(vigilante_task(application))
+
+    logger.info("Arrancando vigilante de conexión con Binance...")
+    _spawn(watchdog_task(application))
 
     if TELEGRAM_CHAT_ID_ALERTAS:
         logger.info(f"Arrancando escáner de alertas hacia el canal {TELEGRAM_CHAT_ID_ALERTAS}...")
-        asyncio.create_task(run_alerts(application.bot, TELEGRAM_CHAT_ID_ALERTAS))
+        _spawn(run_alerts(application.bot, TELEGRAM_CHAT_ID_ALERTAS))
     else:
         logger.warning("Escáner de alertas desactivado: TELEGRAM_CHAT_ID_ALERTAS no configurado.")
+
+
+async def post_stop(application: Application):
+    """Cancela las tareas de segundo plano para que el bucle de eventos se cierre sin avisos."""
+    for task in BACKGROUND_TASKS:
+        task.cancel()
+    if BACKGROUND_TASKS:
+        await asyncio.gather(*BACKGROUND_TASKS, return_exceptions=True)
+        BACKGROUND_TASKS.clear()
 
 
 def main():
@@ -111,11 +155,11 @@ def main():
     # 1. Inicializar almacenamiento SQLite
     init_db()
 
-    # 2. Pre-cargar filtros de símbolos en memoria
-    binance_cache.refresh()
+    # 2. Pre-cargar filtros de símbolos en memoria (esperando a que haya red)
+    preload_binance_filters()
 
     # 3. Construir aplicación de Telegram con hook post_init
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(post_init).build()
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_init(post_init).post_stop(post_stop).build()
 
     # 4. Flujo interactivo de cobertura
     conv_handler = ConversationHandler(
