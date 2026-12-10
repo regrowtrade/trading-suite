@@ -7,6 +7,7 @@ SQLite para restaurarse tras un reinicio.
 
 import asyncio
 import math
+from uuid import uuid4
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -23,8 +24,12 @@ from binance_service import (
     binance_cache,
     async_get_positions,
     async_create_limit_order,
-    async_cancel_order,
+    async_find_order,
+    async_cancel_tracked_order,
     async_cancel_all_open_orders,
+    OPEN_ORDER_STATUSES,
+    FINAL_ORDER_STATUSES,
+    position_order_locks,
 )
 from database import (
     save_tp_monitor,
@@ -32,13 +37,14 @@ from database import (
     mark_tp_status,
     get_tp_monitor,
     get_active_tp_monitors,
+    record_tp_fill,
 )
 from bot_handlers import auth_filter, safe_send
 
 # Estados de conversación
 TP_SYMBOL, TP_PCT, TP_CONFIRM = range(3)
 
-# Tareas en memoria: {symbol: {"task", "chat_id", "order_id", "entry_price", "take_profit"}}
+# Tareas en memoria
 TP_TASKS = {}
 
 _ENTRY_EPS = 1e-9
@@ -53,103 +59,106 @@ def normalize_symbol(raw: str) -> str:
 
 # ─── Monitor de Take Profit ──────────────────────────────────────────────────
 
+async def read_tp_fill(symbol: str, tp: dict | None):
+    if not tp:
+        return None
+    order_id = tp["order_id"]
+    if tp["pending_client_id"]:
+        order = await async_find_order(symbol, client_id=tp["pending_client_id"])
+        order_id = order["orderId"] if order else None
+        update_tp_monitor(symbol, order_id, tp["entry_price"])
+    else:
+        order = await async_find_order(symbol, order_id) if order_id is not None else None
+    if order:
+        record_tp_fill(symbol, order_id, float(order["executedQty"]))
+    return order
+
+
+async def _cancel_tp_order(symbol: str, order_id: int):
+    order = await async_cancel_tracked_order(symbol, order_id)
+    if order:
+        record_tp_fill(symbol, order_id, float(order["executedQty"]))
+    update_tp_monitor(symbol, order_id=None)
+
+
+async def _sync_tp(symbol: str, tp: dict):
+    entry_price = tp["entry_price"]
+    side, take_profit = tp["side"], tp["take_profit"]
+    order = await read_tp_fill(symbol, tp)
+    order_id = order["orderId"] if order else tp["order_id"]
+    long, short = await async_get_positions(symbol)
+    active, opposite = (long, short) if side == "LONG" else (short, long)
+
+    if active and not opposite and order and order.get("status") in OPEN_ORDER_STATUSES:
+        remaining = float(order["origQty"]) - float(order["executedQty"])
+        if (entry_price is not None and abs(active["precio_entrada"] - entry_price) <= _ENTRY_EPS
+                and math.isclose(remaining, active["cantidad"], rel_tol=0, abs_tol=1e-9)):
+            return None
+
+    if order_id is not None:
+        if order and order.get("status") in OPEN_ORDER_STATUSES:
+            await _cancel_tp_order(symbol, order_id)
+            long, short = await async_get_positions(symbol)
+            active, opposite = (long, short) if side == "LONG" else (short, long)
+        elif not order or order.get("status") in FINAL_ORDER_STATUSES:
+            update_tp_monitor(symbol, order_id=None)
+        else:
+            raise RuntimeError(f"Estado del TP #{order_id} sin confirmar: {order.get('status')}")
+
+    if not active or opposite:
+        mark_tp_status(symbol, "HEDGE_ACTIVATED" if opposite else "CLOSED")
+        TP_TASKS.pop(symbol, None)
+        if active and opposite:
+            return f"⚠️ Cobertura activada en {symbol}: monitoreo TP detenido."
+        return f"ℹ️ La posición {side} de {symbol} se cerró. Monitoreo TP detenido."
+
+    cur_entry, qty = active["precio_entrada"], active["cantidad"]
+    if cur_entry <= 0:
+        return None
+    offset = take_profit / 100 if side == "LONG" else -take_profit / 100
+    tp_price = cur_entry * (1 + offset)
+    tp_side = "SELL" if side == "LONG" else "BUY"
+    client_id = uuid4().hex
+    update_tp_monitor(symbol, None, cur_entry, pending_client_id=client_id)
+    order = await async_create_limit_order(symbol, tp_side, qty, tp_price, side, client_id=client_id)
+    update_tp_monitor(symbol, order_id=order["orderId"], entry_price=cur_entry)
+    return f"🎯 TP de {symbol}: `{qty:.12g}` a `{float(order.get('price') or tp_price):.12g}` ({take_profit}%)."
+
+
 async def monitor_tp(
     context: ContextTypes.DEFAULT_TYPE,
     symbol: str,
-    take_profit: float,
     chat_id: int | str,
-    initial_order_id: int | None = None,
-    initial_entry_price: float | None = None,
 ):
     bot = getattr(context, "bot", context)
-    order_id = initial_order_id
-    entry_price = initial_entry_price
-
-    logger.info(f"[TP] Iniciando monitoreo para {symbol} ({take_profit}%)")
-
+    warned = False
     while True:
         await asyncio.sleep(2)
         try:
-            pos_long, pos_short = await async_get_positions(symbol)
-            has_long = bool(pos_long and pos_long["cantidad"] > 0)
-            has_short = bool(pos_short and pos_short["cantidad"] > 0)
-
-            # 🚨 Escenario 1: cobertura activada (LONG y SHORT simultáneos)
-            if has_long and has_short:
-                await async_cancel_all_open_orders(symbol)
-                mark_tp_status(symbol, "HEDGE_ACTIVATED")
-                TP_TASKS.pop(symbol, None)
-                await safe_send(
-                    bot, chat_id,
-                    f"⚠️ **Cobertura activada en {symbol}**: TP automático cancelado y monitoreo detenido.",
-                    parse_mode="Markdown",
-                )
+            async with position_order_locks[symbol]:
+                tp = get_tp_monitor(symbol)
+                if not tp or tp["status"] != "ACTIVE":
+                    return
+                message = await _sync_tp(symbol, tp)
+                stopped = symbol not in TP_TASKS
+            warned = False
+            if message:
+                await safe_send(bot, chat_id, message, parse_mode="Markdown")
+            if stopped:
                 return
-
-            # 🚨 Escenario 2: posición cerrada
-            if not has_long and not has_short:
-                await async_cancel_all_open_orders(symbol)
-                mark_tp_status(symbol, "CLOSED")
-                TP_TASKS.pop(symbol, None)
-                await safe_send(
-                    bot, chat_id,
-                    f"✅ Posición cerrada en {symbol}. Monitoreo TP detenido.",
-                    parse_mode="Markdown",
-                )
-                return
-
-            # 🟢 Escenario 3: una posición activa
-            active = pos_long if has_long else pos_short
-            side = "LONG" if has_long else "SHORT"
-            cur_entry = float(active["precio_entrada"])
-            qty = float(active["cantidad"])
-
-            if cur_entry <= 0:
-                continue
-
-            # Reemplaza el TP solo si cambió el precio de entrada
-            if entry_price is None or abs(cur_entry - entry_price) > _ENTRY_EPS:
-                if order_id is not None:
-                    await async_cancel_order(symbol, order_id)
-                    order_id = None
-
-                tp_price = cur_entry * (1 + take_profit / 100) if side == "LONG" else cur_entry * (1 - take_profit / 100)
-                tp_side = "SELL" if side == "LONG" else "BUY"
-
-                try:
-                    res = await async_create_limit_order(symbol, tp_side, qty, tp_price, side)
-                    order_id = res["orderId"]
-                    entry_price = cur_entry
-                    update_tp_monitor(symbol, order_id=order_id, entry_price=entry_price)
-                    await safe_send(
-                        bot, chat_id,
-                        f"🎯 **TP colocado en {symbol}**: `{tp_price:.6f}` ({take_profit}%)",
-                        parse_mode="Markdown",
-                    )
-                except Exception as e:
-                    logger.error(f"[TP] Error colocando TP en {symbol}: {e}")
-                    await safe_send(bot, chat_id, f"⚠️ Error colocando TP en {symbol}: {e}")
-
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.error(f"[TP] Error en monitoreo de {symbol}: {e}")
+            if not warned:
+                await safe_send(bot, chat_id, f"⚠️ No se pudo verificar o actualizar el TP de {symbol}: {e}")
+                warned = True
 
 
 def restore_tp_monitor(application, tp):
     """Reinicia un monitor TP a partir del estado persistido."""
     symbol = tp["symbol"]
-    task = asyncio.create_task(monitor_tp(
-        application, symbol, tp["take_profit"], tp["chat_id"],
-        tp.get("order_id"), tp.get("entry_price"),
-    ))
-    TP_TASKS[symbol] = {
-        "task": task,
-        "chat_id": tp["chat_id"],
-        "order_id": tp.get("order_id"),
-        "entry_price": tp.get("entry_price"),
-        "take_profit": tp["take_profit"],
-    }
+    TP_TASKS[symbol] = asyncio.create_task(monitor_tp(application, symbol, tp["chat_id"]))
 
 
 # ─── Flujo de Conversación /tp ───────────────────────────────────────────────
@@ -263,14 +272,7 @@ async def confirmar_tp(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.edit_message_text("⏳ Iniciando monitoreo de Take Profit...")
 
     save_tp_monitor(symbol=symbol, chat_id=chat_id, take_profit=pct, side=side)
-    task = asyncio.create_task(monitor_tp(context, symbol, pct, chat_id))
-    TP_TASKS[symbol] = {
-        "task": task,
-        "chat_id": chat_id,
-        "order_id": None,
-        "entry_price": None,
-        "take_profit": pct,
-    }
+    restore_tp_monitor(context, {"symbol": symbol, "chat_id": chat_id})
 
     await safe_send(
         context.bot, chat_id,
@@ -318,18 +320,25 @@ async def tpcancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     symbol = normalize_symbol(context.args[0])
 
-    info = TP_TASKS.pop(symbol, None)
-    if info and info["task"]:
-        info["task"].cancel()
-
-    try:
-        await async_cancel_all_open_orders(symbol)
-    except Exception as e:
-        logger.warning(f"[TP] Error cancelando órdenes de {symbol}: {e}")
-
-    mark_tp_status(symbol, "STOPPED")
+    async with position_order_locks[symbol]:
+        tp = get_tp_monitor(symbol)
+        try:
+            if tp and tp["pending_client_id"]:
+                await read_tp_fill(symbol, tp)
+                tp = get_tp_monitor(symbol)
+            if tp and tp["order_id"] is not None:
+                await _cancel_tp_order(symbol, tp["order_id"])
+        except Exception as exc:
+            await update.message.reply_text(f"⚠️ No se confirmó la cancelación del TP de {symbol}: {exc}")
+            return
+        task = TP_TASKS.pop(symbol, None)
+        if task:
+            task.cancel()
+        mark_tp_status(symbol, "STOPPED")
+        canceled = await async_cancel_all_open_orders(symbol)
     await update.message.reply_text(
-        f"🛑 Monitoreo TP detenido para `{symbol}`. Órdenes pendientes canceladas.",
+        f"🛑 Monitoreo TP detenido para `{symbol}`. "
+        + ("Órdenes pendientes canceladas." if canceled else "No se confirmó la cancelación de las demás órdenes."),
         parse_mode="Markdown",
     )
 

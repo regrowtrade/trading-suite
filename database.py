@@ -68,11 +68,24 @@ def init_db():
                 updated_at TEXT NOT NULL
             )
         """)
-        # Migración: agregar columna entry_order_ids si la tabla ya existía
-        try:
-            cursor.execute("ALTER TABLE protections ADD COLUMN entry_order_ids TEXT NOT NULL DEFAULT '[]'")
-        except sqlite3.OperationalError:
-            pass
+        for table, columns in {
+            "protections": {
+                "entry_order_ids": "TEXT NOT NULL DEFAULT '[]'",
+                "working_type": "TEXT",
+                "tp_filled_at_start": "REAL NOT NULL DEFAULT 0",
+                "rearm_pending": "INTEGER NOT NULL DEFAULT 0",
+                "pending_order": "TEXT",
+            },
+            "tp_monitors": {
+                "filled_qty": "REAL NOT NULL DEFAULT 0",
+                "order_filled_qty": "REAL NOT NULL DEFAULT 0",
+                "pending_client_id": "TEXT",
+            },
+        }.items():
+            existing = {row["name"] for row in cursor.execute(f"PRAGMA table_info({table})")}
+            for name, definition in columns.items():
+                if name not in existing:
+                    cursor.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -188,29 +201,31 @@ def save_tp_monitor(symbol: str, chat_id: int, take_profit: float, side: str):
                 take_profit=excluded.take_profit,
                 order_id=NULL,
                 entry_price=NULL,
+                order_filled_qty=0,
+                pending_client_id=NULL,
                 status='ACTIVE',
                 updated_at=excluded.updated_at
         """, (symbol, chat_id, side, take_profit, now, now))
         conn.commit()
 
-def update_tp_monitor(symbol: str, order_id=_UNSET, entry_price=_UNSET):
-    """Actualiza la orden TP vigente y/o el precio de entrada asociado."""
+def update_tp_monitor(symbol: str, order_id: int | None, entry_price: float | None = None,
+                      pending_client_id: str | None = None):
+    """Guarda el intento de colocación del TP o confirma su orden de Binance."""
     now = datetime.now(timezone.utc).isoformat()
     with get_connection() as conn:
-        cursor = conn.cursor()
-        if order_id is not _UNSET and entry_price is not _UNSET:
-            cursor.execute("""
-                UPDATE tp_monitors SET order_id=?, entry_price=?, updated_at=? WHERE symbol=?
-            """, (order_id, entry_price, now, symbol))
-        elif order_id is not _UNSET:
-            cursor.execute("""
-                UPDATE tp_monitors SET order_id=?, updated_at=? WHERE symbol=?
-            """, (order_id, now, symbol))
-        elif entry_price is not _UNSET:
-            cursor.execute("""
-                UPDATE tp_monitors SET entry_price=?, updated_at=? WHERE symbol=?
-            """, (entry_price, now, symbol))
-        conn.commit()
+        conn.execute("""
+            UPDATE tp_monitors SET order_id=?, entry_price=?, pending_client_id=?, order_filled_qty=0,
+                updated_at=? WHERE symbol=?
+        """, (order_id, entry_price, pending_client_id, now, symbol))
+
+def record_tp_fill(symbol: str, order_id: int, executed_qty: float):
+    """Acumula ejecuciones del TP sin contar dos veces la misma cantidad."""
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE tp_monitors
+            SET filled_qty=filled_qty + (? - order_filled_qty), order_filled_qty=?
+            WHERE symbol=? AND order_id=? AND order_filled_qty < ?
+        """, (executed_qty, executed_qty, symbol, order_id, executed_qty))
 
 def mark_tp_status(symbol: str, status: str):
     """Actualiza el estado del monitor TP ('CLOSED', 'HEDGE_ACTIVATED', 'STOPPED')."""
@@ -242,7 +257,8 @@ def get_active_tp_monitors() -> list[dict]:
 def save_protection(symbol: str, chat_id: int, direction: str, risk_pct: float, risk_usd: float,
                     dist_pct: float, num_recompras: int, entry_price: float, entry_qty: float,
                     total_qty: float, avg_price: float, trigger_price: float,
-                    entry_order_ids: list, recompra_order_ids: list, protection_order_id: int | None = None):
+                    entry_order_ids: list, recompra_order_ids: list, protection_order_id: int | None = None,
+                    working_type: str | None = None, tp_filled_at_start: float = 0):
     """Crea o actualiza una protección activa para un símbolo."""
     now = datetime.now(timezone.utc).isoformat()
     entry_json = json.dumps(entry_order_ids)
@@ -253,8 +269,9 @@ def save_protection(symbol: str, chat_id: int, direction: str, risk_pct: float, 
             INSERT INTO protections (
                 symbol, chat_id, direction, risk_pct, risk_usd, dist_pct, num_recompras,
                 entry_price, entry_qty, total_qty, avg_price, trigger_price,
-                entry_order_ids, recompra_order_ids, protection_order_id, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+                entry_order_ids, recompra_order_ids, protection_order_id, working_type,
+                tp_filled_at_start, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
             ON CONFLICT(symbol) DO UPDATE SET
                 chat_id=excluded.chat_id,
                 direction=excluded.direction,
@@ -270,31 +287,32 @@ def save_protection(symbol: str, chat_id: int, direction: str, risk_pct: float, 
                 entry_order_ids=excluded.entry_order_ids,
                 recompra_order_ids=excluded.recompra_order_ids,
                 protection_order_id=excluded.protection_order_id,
+                working_type=excluded.working_type,
+                tp_filled_at_start=excluded.tp_filled_at_start,
+                rearm_pending=0,
+                pending_order=NULL,
                 status='ACTIVE',
                 updated_at=excluded.updated_at
         """, (symbol, chat_id, direction, risk_pct, risk_usd, dist_pct, num_recompras,
               entry_price, entry_qty, total_qty, avg_price, trigger_price,
-              entry_json, recompra_json, protection_order_id, now, now))
+              entry_json, recompra_json, protection_order_id, working_type, tp_filled_at_start, now, now))
         conn.commit()
 
-def update_protection_orders(symbol: str, protection_order_id=_UNSET, recompra_order_ids=_UNSET):
-    """Actualiza los IDs de la orden de protección y/o recompras."""
-    now = datetime.now(timezone.utc).isoformat()
+def update_protection_orders(symbol: str, protection_order_id=_UNSET, recompra_order_ids=_UNSET,
+                             rearm_pending=_UNSET, working_type=_UNSET, pending_order=_UNSET):
+    """Guarda el progreso del reemplazo de las órdenes de protección."""
+    fields = {
+        "protection_order_id": protection_order_id,
+        "recompra_order_ids": json.dumps(recompra_order_ids) if recompra_order_ids is not _UNSET else _UNSET,
+        "rearm_pending": rearm_pending,
+        "working_type": working_type,
+        "pending_order": pending_order,
+    }
+    changes = {key: value for key, value in fields.items() if value is not _UNSET}
+    changes["updated_at"] = datetime.now(timezone.utc).isoformat()
+    assignments = ", ".join(f"{key}=?" for key in changes)
     with get_connection() as conn:
-        cursor = conn.cursor()
-        if protection_order_id is not _UNSET and recompra_order_ids is not _UNSET:
-            cursor.execute("""
-                UPDATE protections SET protection_order_id=?, recompra_order_ids=?, updated_at=? WHERE symbol=?
-            """, (protection_order_id, json.dumps(recompra_order_ids), now, symbol))
-        elif protection_order_id is not _UNSET:
-            cursor.execute("""
-                UPDATE protections SET protection_order_id=?, updated_at=? WHERE symbol=?
-            """, (protection_order_id, now, symbol))
-        elif recompra_order_ids is not _UNSET:
-            cursor.execute("""
-                UPDATE protections SET recompra_order_ids=?, updated_at=? WHERE symbol=?
-            """, (json.dumps(recompra_order_ids), now, symbol))
-        conn.commit()
+        conn.execute(f"UPDATE protections SET {assignments} WHERE symbol=?", (*changes.values(), symbol))
 
 def mark_protection_status(symbol: str, status: str):
     """Actualiza el estado de la protección ('TRIGGERED', 'CLOSED', 'CANCELED')."""

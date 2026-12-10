@@ -14,7 +14,9 @@ import asyncio
 import math
 import time
 from decimal import Decimal
+from uuid import uuid4
 
+from binance.exceptions import BinanceAPIException
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     CommandHandler,
@@ -34,23 +36,32 @@ from binance_service import (
     async_get_all_active_positions,
     async_get_all_open_orders,
     async_get_order,
+    async_get_sl_order,
+    async_find_order,
+    async_find_algo_order,
     async_create_limit_order,
     async_create_stop_market_qty_order,
     async_cancel_order,
+    async_cancel_tracked_order,
     async_cancel_algo_order,
     async_cancel_all_open_orders,
     async_cancel_all_algo_open_orders,
+    FINAL_ORDER_STATUSES,
+    position_order_locks,
 )
 from database import (
     save_protection,
+    update_protection_orders,
     mark_protection_status,
     get_protection,
     get_active_protections,
     get_active_hedges,
     get_active_tp_monitors,
+    get_tp_monitor,
     get_setting,
     set_setting,
 )
+from auto_tp import read_tp_fill
 from bot_handlers import auth_filter, safe_send
 
 # Estados de conversación de /proteger
@@ -173,11 +184,6 @@ def _get_known_order_ids() -> set:
     for t in get_active_tp_monitors():
         if t.get("order_id"):
             ids.add(t["order_id"])
-    for info in PROTECTION_TASKS.values():
-        ids.update(info.get("entry_order_ids", []))
-        ids.update(info.get("recompra_order_ids", []))
-        if info.get("protection_order_id"):
-            ids.add(info["protection_order_id"])
     return ids
 
 
@@ -201,29 +207,57 @@ async def place_protection(context, symbol: str, direction: str, entry_price: fl
                            num_recompras: int, chat_id, working_type: str = "MARK_PRICE",
                            entry_order_ids: list | None = None):
     entry_order_ids = entry_order_ids or []
+    async with position_order_locks[symbol]:
+        existing = get_protection(symbol)
+        if existing and existing["status"] == "ACTIVE":
+            raise ValueError(f"Ya existe una protección activa para {symbol}.")
+        tp_filled = await _tp_filled_quantity(symbol)
+        if not entry_order_ids:
+            pos = _single_position(await async_get_positions(symbol), direction)
+            if not pos:
+                raise ValueError(f"Ya no hay una posición {direction} sin cobertura en {symbol}.")
+            entry_price, entry_qty = pos["precio_entrada"], pos["cantidad"]
+        result = await _place_protection_orders(
+            symbol, direction, entry_price, entry_qty, risk_pct, dist_pct,
+            num_recompras, chat_id, working_type, entry_order_ids, tp_filled,
+        )
+        _start_protection_monitor(context, symbol, chat_id)
+        return result
+
+
+async def _place_protection_orders(symbol, direction, entry_price, entry_qty, risk_pct,
+                                   dist_pct, num_recompras, chat_id, working_type,
+                                   entry_order_ids, tp_filled_at_start, rearm=False):
     filters = binance_cache.get_filters(symbol)
     if not filters:
         raise ValueError(f"Filtros no encontrados para {symbol}")
 
     balance = await async_get_wallet_balance()
+    if balance <= 0:
+        raise ValueError("No se pudo confirmar un saldo disponible para calcular el riesgo.")
     risk_usd = balance * risk_pct / 100
 
     levels, total_qty, avg = build_plan(direction, entry_price, entry_qty, dist_pct, num_recompras, filters)
+    if total_qty <= 0:
+        raise ValueError("La posición restante es demasiado pequeña para protegerla.")
     trigger = avg - risk_usd / total_qty if direction == "LONG" else avg + risk_usd / total_qty
     trigger = float(round_price(trigger, filters["tickSize"]))
 
     prices = [p for p, _ in levels]
-    if direction == "LONG":
-        if trigger <= 0 or trigger >= min(prices):
-            raise ValueError(f"Gatillo inválido {trigger}. El riesgo {risk_pct}% es demasiado grande para el tamaño del stack.")
-    else:
-        if trigger <= max(prices):
-            raise ValueError(f"Gatillo inválido {trigger}. El riesgo {risk_pct}% es demasiado grande para el tamaño del stack.")
+    if trigger <= 0:
+        raise ValueError(f"El riesgo de {risk_pct}% da un gatillo no positivo ({trigger:g}).")
+    if (direction == "LONG" and trigger >= min(prices)) or (direction == "SHORT" and trigger <= max(prices)):
+        raise ValueError(f"El gatillo calculado ({trigger:g}) se activaría antes de completar las recompras.")
 
     min_notional = filters.get("minNotional", Decimal("5.0"))
     for p, q in levels:
         if Decimal(str(q)) * Decimal(str(p)) < min_notional:
             raise ValueError(f"Nivel {q} @ {p} por debajo del mínimo nocional de Binance ({min_notional} USDT).")
+
+    if rearm:
+        position = _single_position(await async_get_positions(symbol), direction)
+        if not position or (position["cantidad"], position["precio_entrada"]) != (entry_qty, entry_price):
+            raise RuntimeError("La posición cambió durante el recálculo.")
 
     # 1. Colocar recompras (LIMIT)
     recompra_ids = []
@@ -231,13 +265,26 @@ async def place_protection(context, symbol: str, direction: str, entry_price: fl
     placed_levels = [levels[0]]  # la entrada ya existe (o está pendiente)
     errors = []
     for p, q in levels[1:]:
+        client_id = uuid4().hex if rearm else None
+        if rearm:
+            update_protection_orders(symbol, pending_order=f"rebuy:{client_id}")
         try:
-            res = await async_create_limit_order(symbol, recompra_side, q, p, direction)
-            recompra_ids.append(res["orderId"])
-            placed_levels.append((p, q))
+            res = await async_create_limit_order(symbol, recompra_side, q, p, direction, client_id=client_id)
         except Exception as e:
-            errors.append(str(e))
-            logger.error(f"[Proteccion] Error colocando recompra {q}@{p} en {symbol}: {e}")
+            if rearm and (not isinstance(e, BinanceAPIException) or e.status_code >= 500
+                          or e.code in (-1000, -1001, -1006, -1007)):
+                raise  # El próximo ciclo comprueba el ID antes de volver a colocar.
+            res = await async_find_order(symbol, client_id=client_id) if rearm else None
+            if not res:
+                if rearm:
+                    update_protection_orders(symbol, pending_order=None)
+                errors.append(str(e))
+                logger.error(f"[Proteccion] Error colocando recompra {q}@{p} en {symbol}: {e}")
+                continue
+        recompra_ids.append(res["orderId"])
+        placed_levels.append((p, q))
+        if rearm:
+            update_protection_orders(symbol, recompra_order_ids=recompra_ids, pending_order=None)
 
     # 2. Recalcular con lo efectivamente colocado si hubo errores
     if errors:
@@ -249,12 +296,21 @@ async def place_protection(context, symbol: str, direction: str, entry_price: fl
     # 3. Colocar cobertura STOP_MARKET (algo order)
     prot_side = "SELL" if direction == "LONG" else "BUY"
     prot_pos_side = "SHORT" if direction == "LONG" else "LONG"
+    client_id = uuid4().hex if rearm else None
+    if rearm:
+        position = _single_position(await async_get_positions(symbol), direction)
+        if not position or position["cantidad"] < entry_qty:
+            raise RuntimeError("Se redujo la posición antes de colocar la nueva cobertura.")
+        update_protection_orders(symbol, pending_order=f"stop:{client_id}")
     try:
-        res = await async_create_stop_market_qty_order(symbol, prot_side, prot_pos_side, trigger, total_qty, working_type)
+        res = await async_create_stop_market_qty_order(
+            symbol, prot_side, prot_pos_side, trigger, total_qty, working_type, client_id=client_id,
+        )
         protection_order_id = res["algoId"]
-    except Exception as e:
-        for oid in recompra_ids:
-            await async_cancel_order(symbol, oid)
+    except Exception:
+        if not rearm:
+            for oid in recompra_ids:
+                await async_cancel_tracked_order(symbol, oid)
         raise
 
     save_protection(
@@ -263,19 +319,9 @@ async def place_protection(context, symbol: str, direction: str, entry_price: fl
         entry_price=entry_price, entry_qty=entry_qty, total_qty=total_qty,
         avg_price=avg, trigger_price=trigger,
         entry_order_ids=entry_order_ids, recompra_order_ids=recompra_ids,
-        protection_order_id=protection_order_id,
+        protection_order_id=protection_order_id, working_type=working_type,
+        tp_filled_at_start=tp_filled_at_start,
     )
-
-    task = asyncio.create_task(monitor_protection(
-        context, symbol, direction, chat_id, entry_order_ids, recompra_ids,
-        protection_order_id, trigger, risk_usd, total_qty,
-    ))
-    PROTECTION_TASKS[symbol] = {
-        "task": task, "chat_id": chat_id, "direction": direction,
-        "entry_order_ids": entry_order_ids, "recompra_order_ids": recompra_ids,
-        "protection_order_id": protection_order_id,
-        "trigger_price": trigger, "risk_usd": risk_usd, "total_qty": total_qty,
-    }
 
     return {
         "levels": placed_levels, "total_qty": total_qty, "avg": avg,
@@ -285,6 +331,86 @@ async def place_protection(context, symbol: str, direction: str, entry_price: fl
 
 
 # ─── Monitor de protección ───────────────────────────────────────────────────
+
+def _single_position(positions, direction):
+    long, short = positions
+    active, opposite = (long, short) if direction == "LONG" else (short, long)
+    return active if not opposite else None
+
+
+async def _tp_filled_quantity(symbol):
+    tp = get_tp_monitor(symbol)
+    if not tp:
+        return 0
+    if tp["status"] == "ACTIVE":
+        await read_tp_fill(symbol, tp)
+        tp = get_tp_monitor(symbol)
+    return tp["filled_qty"]
+
+
+async def _cancel_protection_stop(symbol, algo_id, working_type=None):
+    order = await async_get_sl_order(symbol, algo_id)
+    working_type = working_type or order.get("workingType")
+    if order.get("algoStatus") == "NEW":
+        result = await async_cancel_algo_order(symbol, algo_id)
+        if result and str(result.get("code")) == "200":
+            return working_type
+        order = await async_get_sl_order(symbol, algo_id)
+    if (order.get("algoStatus") in {"CANCELED", "EXPIRED", "REJECTED"}
+            and str(order.get("actualOrderId") or "0") == "0"):
+        return working_type
+    raise RuntimeError(f"No se confirmó que la cobertura #{algo_id} se canceló sin ejecutarse.")
+
+
+async def _remove_protection_orders(p):
+    symbol = p["symbol"]
+    await _recover_protection_order(p)
+    if p["protection_order_id"] is not None:
+        working_type = await _cancel_protection_stop(symbol, p["protection_order_id"], p["working_type"])
+        update_protection_orders(symbol, protection_order_id=None, working_type=working_type)
+        p["working_type"] = working_type
+    for oid in p["recompra_order_ids"]:
+        await async_cancel_tracked_order(symbol, oid)
+    update_protection_orders(symbol, recompra_order_ids=[])
+
+
+async def _recover_protection_order(p):
+    if not p["pending_order"]:
+        return
+    symbol = p["symbol"]
+    kind, client_id = p["pending_order"].split(":", 1)
+    if kind == "stop":
+        stop = await async_find_algo_order(symbol, client_id=client_id)
+        p["protection_order_id"] = stop["algoId"] if stop else None
+    else:
+        order = await async_find_order(symbol, client_id=client_id)
+        if order:
+            p["recompra_order_ids"].append(order["orderId"])
+    update_protection_orders(symbol, protection_order_id=p["protection_order_id"],
+                             recompra_order_ids=p["recompra_order_ids"], pending_order=None)
+
+
+async def _rearm_protection(p):
+    symbol, direction = p["symbol"], p["direction"]
+    await _remove_protection_orders(p)
+    tp_filled = await _tp_filled_quantity(symbol)
+    pos = _single_position(await async_get_positions(symbol), direction)
+    if not pos:
+        return None  # El siguiente ciclo procesa el cierre o la activación de la cobertura.
+
+    result = await _place_protection_orders(
+        symbol, direction, pos["precio_entrada"], pos["cantidad"], p["risk_pct"],
+        p["dist_pct"], p["num_recompras"], p["chat_id"],
+        p["working_type"] or load_defaults()["working_type"], [], tp_filled, rearm=True,
+    )
+    rebuys = ", ".join(f"`{qty:.12g}` a `{price:.12g}`" for price, qty in result["levels"][1:]) or "ninguna"
+    message = (f"🛡️ Protección recalculada en {symbol}: quedan `{pos['cantidad']:.12g}` a "
+               f"`{pos['precio_entrada']:.12g}`.\n• Recompras confirmadas: {rebuys}\n"
+               f"• Cobertura: `{result['total_qty']:.12g}` con gatillo en `{result['trigger']:.12g}`")
+    if result["errors"]:
+        message += f"\n⚠️ No se colocaron {len(result['errors'])} recompras. La cobertura cubre el tamaño confirmado."
+    return message
+
 
 async def _entry_state(symbol: str, entry_order_ids: list) -> str:
     """Estado de la entrada: 'active' (pendiente), 'filled' o 'dead' (cancelada)."""
@@ -306,119 +432,103 @@ async def _entry_state(symbol: str, entry_order_ids: list) -> str:
     return "active"
 
 
-async def monitor_protection(context, symbol: str, direction: str, chat_id,
-                            entry_order_ids: list, recompra_order_ids: list,
-                            protection_order_id: int, trigger_price: float,
-                            risk_usd: float, total_qty: float):
+async def monitor_protection(context, symbol: str, chat_id):
     bot = getattr(context, "bot", context)
-    reported = set()
-    triggered = False
-    saw_position = False
-
-    logger.info(f"[Proteccion] Monitor iniciado para {symbol} ({direction}). Gatillo {trigger_price}")
+    reported = {}
+    warned = False
 
     while True:
         await asyncio.sleep(3)
         try:
-            pos_long, pos_short = await async_get_positions(symbol)
-            has_long = bool(pos_long and pos_long["cantidad"] > 0)
-            has_short = bool(pos_short and pos_short["cantidad"] > 0)
-            has_position = has_long or has_short
-            if has_position:
-                saw_position = True
-
-            # 1. ¿Se activó la cobertura? (aparece el lado contrario)
-            if not triggered:
-                hit = (direction == "LONG" and has_short) or (direction == "SHORT" and has_long)
-                if hit:
-                    triggered = True
-                    mark_protection_status(symbol, "TRIGGERED")
-                    for oid in recompra_order_ids:
-                        await async_cancel_order(symbol, oid)
-                    await safe_send(
-                        bot, chat_id,
-                        f"🚨 **COBERTURA EJECUTADA en {symbol}**\n\n"
-                        f"• Pérdida congelada ≈ `{risk_usd:.2f} USDT`\n"
-                        f"• Ahora tienes {direction} + lado contrario bloqueados.\n\n"
-                        f"Lanza `/cobertura` para gestionar el desmonte.",
-                        parse_mode="Markdown",
-                    )
-                    PROTECTION_TASKS.pop(symbol, None)
+            async with position_order_locks[symbol]:
+                p = get_protection(symbol)
+                if not p or p["status"] != "ACTIVE":
                     return
-
-            # 2. Sin posición: distinguir entre "esperando entrada" y "entrada cancelada/cerrada"
-            if not has_position:
-                state = await _entry_state(symbol, entry_order_ids)
-                if state == "active":
-                    continue  # la orden de entrada sigue pendiente
-                if state == "dead":
-                    # entrada cancelada sin llenar
-                    await _cancel_all_orders(symbol)
-                    mark_protection_status(symbol, "CLOSED")
-                    await safe_send(
-                        bot, chat_id,
-                        f"ℹ️ Entrada cancelada en {symbol}. Protección y recompras pendientes retiradas.",
-                    )
+                messages, stopped = await _sync_protection(p, reported)
+                if stopped:
                     PROTECTION_TASKS.pop(symbol, None)
-                    return
-                # state == 'filled' sin posición → posición cerrada (si ya la vimos)
-                if saw_position:
-                    await _cancel_all_orders(symbol)
-                    mark_protection_status(symbol, "CLOSED")
-                    await safe_send(
-                        bot, chat_id,
-                        f"✅ Posición cerrada en {symbol}. Protección y recompras pendientes canceladas.",
-                        parse_mode="Markdown",
-                    )
-                    PROTECTION_TASKS.pop(symbol, None)
-                    return
-                continue  # transitorio: esperar un ciclo más
-
-            # 3. Notificar ejecución de recompras
-            for oid in recompra_order_ids:
-                if oid in reported:
-                    continue
-                try:
-                    o = await async_get_order(symbol, oid)
-                    st = o.get("status")
-                    if st == "FILLED":
-                        reported.add(oid)
-                        await safe_send(
-                            bot, chat_id,
-                            f"📥 **Recompra ejecutada en {symbol}**: `{o.get('executedQty')}` @ `{o.get('avgPrice') or o.get('price')}`",
-                            parse_mode="Markdown",
-                        )
-                    elif st in ("CANCELED", "EXPIRED", "REJECTED"):
-                        reported.add(oid)
-                        await safe_send(
-                            bot, chat_id,
-                            f"⚠️ Recompra cancelada externamente en {symbol}. Revisa la cobertura: puede quedar sobredimensionada.",
-                        )
-                except Exception:
-                    pass
-
+            warned = False
+            for message in messages:
+                await safe_send(bot, chat_id, message, parse_mode="Markdown")
+            if stopped:
+                return
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.error(f"[Proteccion] Error en monitor de {symbol}: {e}")
+            if not warned:
+                await safe_send(bot, chat_id, f"⚠️ No se pudo verificar o actualizar la protección de {symbol}: {e}")
+                warned = True
+
+
+async def _sync_protection(p, reported):
+    symbol, direction = p["symbol"], p["direction"]
+    long, short = await async_get_positions(symbol)
+    pos, opposite = (long, short) if direction == "LONG" else (short, long)
+    if opposite:
+        await _recover_protection_order(p)
+        for oid in p["recompra_order_ids"]:
+            await async_cancel_tracked_order(symbol, oid)
+        mark_protection_status(symbol, "TRIGGERED")
+        return [f"🚨 Cobertura ejecutada en {symbol}. Usa `/cobertura` para gestionar el desmonte."], True
+    if not pos:
+        if await _entry_state(symbol, p["entry_order_ids"]) == "active":
+            return [], False
+        await _remove_protection_orders(p)
+        mark_protection_status(symbol, "CLOSED")
+        return [f"✅ Sin posición en {symbol}. Protección y recompras retiradas."], True
+    if p["rearm_pending"]:
+        message = await _rearm_protection(p)
+        if message:
+            reported.clear()
+        return [message] if message else [], False
+
+    messages = []
+    filled = 0.0
+    for oid in p["recompra_order_ids"]:
+        order = reported.get(oid) or await async_get_order(symbol, oid)
+        filled += float(order["executedQty"])
+        status = order.get("status")
+        if oid not in reported and status in FINAL_ORDER_STATUSES:
+            reported[oid] = order
+            if status == "FILLED":
+                messages.append(f"📥 Recompra ejecutada en {symbol}: `{order['executedQty']}` a `{order.get('avgPrice') or order['price']}`.")
+            else:
+                messages.append(f"⚠️ Recompra cancelada externamente en {symbol}. Revisa el tamaño de la cobertura.")
+
+    # Una recompra puede haberse ejecutado y descargado entre dos lecturas de posición.
+    # Su cantidad ejecutada permite detectar la descarga aunque vuelva al tamaño inicial.
+    expected = p["entry_qty"] + filled
+    if filled <= 0 or expected - pos["cantidad"] <= 1e-9:
+        return messages, False
+    if p["entry_order_ids"]:
+        entries = [await async_get_order(symbol, oid) for oid in p["entry_order_ids"]]
+        if any(order.get("status") not in FINAL_ORDER_STATUSES for order in entries):
+            return messages, False
+        expected = sum(float(order["executedQty"]) for order in entries) + filled
+
+    tp_filled = await _tp_filled_quantity(symbol)
+    expected -= max(0, tp_filled - p["tp_filled_at_start"])
+    current = _single_position(await async_get_positions(symbol), direction)
+    if (current and expected - current["cantidad"] > 1e-9
+            and await _tp_filled_quantity(symbol) == tp_filled):
+        update_protection_orders(symbol, rearm_pending=True)
+        message = await _rearm_protection(p)
+        if message:
+            reported.clear()
+            messages.append(message)
+    return messages, False
 
 
 def restore_protection_monitor(application, p):
     """Reinicia un monitor de protección a partir del estado persistido."""
-    symbol = p["symbol"]
+    _start_protection_monitor(application, p["symbol"], p["chat_id"])
+
+
+def _start_protection_monitor(context, symbol, chat_id):
     if symbol in PROTECTION_TASKS:
         return
-    task = asyncio.create_task(monitor_protection(
-        application, symbol, p["direction"], p["chat_id"], p["entry_order_ids"],
-        p["recompra_order_ids"], p["protection_order_id"], p["trigger_price"],
-        p["risk_usd"], p["total_qty"],
-    ))
-    PROTECTION_TASKS[symbol] = {
-        "task": task, "chat_id": p["chat_id"], "direction": p["direction"],
-        "entry_order_ids": p["entry_order_ids"], "recompra_order_ids": p["recompra_order_ids"],
-        "protection_order_id": p["protection_order_id"],
-        "trigger_price": p["trigger_price"], "risk_usd": p["risk_usd"], "total_qty": p["total_qty"],
-    }
+    PROTECTION_TASKS[symbol] = asyncio.create_task(monitor_protection(context, symbol, chat_id))
 
 
 # ─── Vigilante automático ────────────────────────────────────────────────────
@@ -721,6 +831,9 @@ async def protecciones_command(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     report = "🛡️ **PROTECCIONES ACTIVAS**\n\n"
     for p in active:
+        if p["rearm_pending"]:
+            report += f"🔹 **{p['symbol']}** ({p['direction']}) — Recalculando; nuevas órdenes sin confirmar.\n\n"
+            continue
         report += (
             f"🔹 **{p['symbol']}** ({p['direction']})\n"
             f"• Riesgo: `{p['risk_usd']:.2f} USDT` ({p['risk_pct']}%)\n"
@@ -742,12 +855,12 @@ async def protegercancelar_command(update: Update, context: ContextTypes.DEFAULT
         return
     symbol = normalize_symbol(context.args[0])
 
-    info = PROTECTION_TASKS.pop(symbol, None)
-    if info and info["task"]:
-        info["task"].cancel()
-
-    await _cancel_all_orders(symbol)
-    mark_protection_status(symbol, "CANCELED")
+    async with position_order_locks[symbol]:
+        task = PROTECTION_TASKS.pop(symbol, None)
+        if task:
+            task.cancel()
+        await _cancel_all_orders(symbol)
+        mark_protection_status(symbol, "CANCELED")
     await update.message.reply_text(
         f"🛑 Protección detenida para `{symbol}`. Recompras y cobertura pendientes canceladas.",
         parse_mode="Markdown",

@@ -1,7 +1,13 @@
 import asyncio
+from collections import defaultdict
 from decimal import Decimal
+from binance.exceptions import BinanceAPIException
 from config import binance_client, logger
 from strategy import round_price, round_quantity
+
+position_order_locks = defaultdict(asyncio.Lock)
+OPEN_ORDER_STATUSES = {"NEW", "PARTIALLY_FILLED"}
+FINAL_ORDER_STATUSES = {"FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"}
 
 class BinanceCache:
     def __init__(self):
@@ -88,7 +94,8 @@ def _sync_get_all_active_positions() -> list[dict]:
         logger.error(f"Error obteniendo posiciones activas: {e}")
     return active
 
-def _sync_create_limit_order(symbol: str, side: str, qty: float, price: float, pos_side: str):
+def _sync_create_limit_order(symbol: str, side: str, qty: float, price: float, pos_side: str,
+                             client_id: str | None = None):
     filters = binance_cache.get_filters(symbol)
     if not filters:
         raise ValueError(f"Filtros no encontrados para el símbolo {symbol}")
@@ -105,6 +112,8 @@ def _sync_create_limit_order(symbol: str, side: str, qty: float, price: float, p
         "price": formatted_price,
         "timeInForce": "GTC",
     }
+    if client_id:
+        params["newClientOrderId"] = client_id
     return binance_client.futures_create_order(**params)
 
 def _sync_create_market_order(symbol: str, side: str, qty: float, pos_side: str):
@@ -168,7 +177,8 @@ def _sync_create_sl_market_order(symbol: str, side: str, pos_side: str, stop_pri
 
     return binance_client.futures_create_order(**params)
 
-def _sync_create_stop_market_qty_order(symbol: str, side: str, pos_side: str, stop_price: float, qty: float, working_type: str = "MARK_PRICE"):
+def _sync_create_stop_market_qty_order(symbol: str, side: str, pos_side: str, stop_price: float, qty: float,
+                                      working_type: str = "MARK_PRICE", client_id: str | None = None):
     """
     Coloca una orden condicional STOP_MARKET que ABRE una posición contraria con una
     cantidad específica (usado para la cobertura de protección).
@@ -192,6 +202,8 @@ def _sync_create_stop_market_qty_order(symbol: str, side: str, pos_side: str, st
         "quantity": formatted_qty,
         "workingType": working_type,
     }
+    if client_id:
+        params["clientAlgoId"] = client_id
     return binance_client.futures_create_algo_order(**params)
 
 def _sync_cancel_algo_order(symbol: str, algo_id: int):
@@ -263,14 +275,42 @@ async def async_get_ticker_price(symbol: str) -> float:
 async def async_get_order(symbol: str, order_id: int):
     return await asyncio.to_thread(binance_client.futures_get_order, symbol=symbol, orderId=order_id)
 
+async def async_find_order(symbol: str, order_id: int | None = None, *, client_id: str | None = None):
+    try:
+        if client_id is None:
+            return await async_get_order(symbol, order_id)
+        return await asyncio.to_thread(binance_client.futures_get_order, symbol=symbol, origClientOrderId=client_id)
+    except BinanceAPIException as exc:
+        if exc.code == -2013:  # Binance no encuentra la orden.
+            return None
+        raise
+
+async def async_cancel_tracked_order(symbol: str, order_id: int):
+    """Devuelve la orden final (si Binance aún la conserva) o falla si sigue abierta."""
+    order = await async_cancel_order(symbol, order_id)
+    if not order or order.get("status") not in FINAL_ORDER_STATUSES:
+        order = await async_find_order(symbol, order_id)
+    if order and order.get("status") not in FINAL_ORDER_STATUSES:
+        raise RuntimeError(f"No se confirmó la cancelación de la orden #{order_id}")
+    return order
+
 async def async_get_sl_order(symbol: str, order_id: int):
     return await asyncio.to_thread(binance_client.futures_get_algo_order, symbol=symbol, algoId=order_id)
+
+async def async_find_algo_order(symbol: str, *, client_id: str):
+    try:
+        return await asyncio.to_thread(binance_client.futures_get_algo_order, symbol=symbol, clientAlgoId=client_id)
+    except BinanceAPIException as exc:
+        if exc.code == -2013:
+            return None
+        raise
 
 async def async_cancel_sl_order(symbol: str, order_id: int):
     return await asyncio.to_thread(binance_client.futures_cancel_algo_order, symbol=symbol, algoId=order_id)
 
-async def async_create_limit_order(symbol: str, side: str, qty: float, price: float, pos_side: str):
-    return await asyncio.to_thread(_sync_create_limit_order, symbol, side, qty, price, pos_side)
+async def async_create_limit_order(symbol: str, side: str, qty: float, price: float, pos_side: str,
+                                   *, client_id: str | None = None):
+    return await asyncio.to_thread(_sync_create_limit_order, symbol, side, qty, price, pos_side, client_id)
 
 async def async_create_market_order(symbol: str, side: str, qty: float, pos_side: str):
     return await asyncio.to_thread(_sync_create_market_order, symbol, side, qty, pos_side)
@@ -278,8 +318,10 @@ async def async_create_market_order(symbol: str, side: str, qty: float, pos_side
 async def async_create_sl_market_order(symbol: str, side: str, pos_side: str, stop_price: float):
     return await asyncio.to_thread(_sync_create_sl_market_order, symbol, side, pos_side, stop_price)
 
-async def async_create_stop_market_qty_order(symbol: str, side: str, pos_side: str, stop_price: float, qty: float, working_type: str = "MARK_PRICE"):
-    return await asyncio.to_thread(_sync_create_stop_market_qty_order, symbol, side, pos_side, stop_price, qty, working_type)
+async def async_create_stop_market_qty_order(symbol: str, side: str, pos_side: str, stop_price: float, qty: float,
+                                            working_type: str = "MARK_PRICE", *, client_id: str | None = None):
+    return await asyncio.to_thread(_sync_create_stop_market_qty_order, symbol, side, pos_side, stop_price,
+                                   qty, working_type, client_id)
 
 async def async_cancel_algo_order(symbol: str, algo_id: int):
     return await asyncio.to_thread(_sync_cancel_algo_order, symbol, algo_id)
