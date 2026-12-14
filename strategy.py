@@ -23,19 +23,48 @@ def distancia_pct(p1: float, p2: float) -> float:
     """Calcula la distancia porcentual entre dos precios de entrada."""
     return abs(p1 - p2) / max(p1, p2) * 100
 
-def calcular_ordenes(start_price: float, initial_qty: float, new_dist: float, direction: str):
+def calcular_ordenes(start_price: float, initial_qty: float, new_dist: float, direction: str,
+                     total_qty: float | None = None):
     """
     Calcula los 4 niveles de la grilla DCA para el desmonte de cobertura.
     direction == 'down': cierre de SHORT (precios decrecientes hacia abajo)
     direction == 'up': cierre de LONG (precios crecientes hacia arriba)
     """
     f = (1 - new_dist / 100) if direction == "down" else (1 + new_dist / 100)
-    return [
-        {"precio": start_price,        "cantidad": initial_qty},
-        {"precio": start_price * f,    "cantidad": initial_qty},
-        {"precio": start_price * f**2, "cantidad": initial_qty * 2},
-        {"precio": start_price * f**3, "cantidad": initial_qty * 4},
-    ]
+    orders = []
+    remaining = Decimal(str(total_qty)) if total_qty is not None else None
+    initial = Decimal(str(initial_qty))
+    for i, multiplier in enumerate((1, 1, 2, 4)):
+        qty = initial * multiplier
+        if remaining is not None:
+            qty = min(qty, remaining)
+            if qty <= 0:
+                break
+            remaining -= qty
+        orders.append({"precio": start_price * f**i, "cantidad": float(qty)})
+    return orders
+
+
+def calcular_sl_conservador(long_qty: float, short_qty: float, orders: list[dict],
+                            perdida_max_usd: float, direction: str):
+    """SL más restrictivo de los escenarios de ejecución completa de cada nivel.
+
+    Es una estimación, no garantiza el resultado ante deslizamiento, latencia,
+    ejecuciones fuera de precio o cambios externos en las posiciones.
+    """
+    total = 0.0
+    value = 0.0
+    stops = []
+    for order in orders:
+        total += order["cantidad"]
+        value += order["precio"] * order["cantidad"]
+        stop = calcular_sl(long_qty, short_qty, total, value / total, perdida_max_usd, direction)
+        if stop is None:
+            return None
+        stops.append(stop)
+    if not stops:
+        return None
+    return max(stops) if direction == "down" else min(stops)
 
 def calcular_sl(long_qty: float, short_qty: float, total_cerrar: float, ultimo_precio: float, perdida_max_usd: float, direction: str):
     """

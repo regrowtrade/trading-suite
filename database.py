@@ -75,11 +75,13 @@ def init_db():
                 "tp_filled_at_start": "REAL NOT NULL DEFAULT 0",
                 "rearm_pending": "INTEGER NOT NULL DEFAULT 0",
                 "pending_order": "TEXT",
+                "clean_tp_enabled": "INTEGER NOT NULL DEFAULT 0",
             },
             "tp_monitors": {
                 "filled_qty": "REAL NOT NULL DEFAULT 0",
                 "order_filled_qty": "REAL NOT NULL DEFAULT 0",
                 "pending_client_id": "TEXT",
+                "mode": "TEXT NOT NULL DEFAULT 'manual'",
             },
         }.items():
             existing = {row["name"] for row in cursor.execute(f"PRAGMA table_info({table})")}
@@ -187,25 +189,26 @@ def get_hedge(symbol: str) -> dict | None:
 
 # ─── Persistencia de Monitores de Take Profit Automático ─────────────────────
 
-def save_tp_monitor(symbol: str, chat_id: int, take_profit: float, side: str):
+def save_tp_monitor(symbol: str, chat_id: int, take_profit: float, side: str, mode: str = "manual"):
     """Crea o reinicia un monitor de Take Profit automático para un símbolo."""
     now = datetime.now(timezone.utc).isoformat()
     with get_connection() as conn:
         cursor = conn.cursor()
         cursor.execute("""
-            INSERT INTO tp_monitors (symbol, chat_id, side, take_profit, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, 'ACTIVE', ?, ?)
+            INSERT INTO tp_monitors (symbol, chat_id, side, take_profit, mode, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
             ON CONFLICT(symbol) DO UPDATE SET
                 chat_id=excluded.chat_id,
                 side=excluded.side,
                 take_profit=excluded.take_profit,
+                mode=excluded.mode,
                 order_id=NULL,
                 entry_price=NULL,
                 order_filled_qty=0,
                 pending_client_id=NULL,
                 status='ACTIVE',
                 updated_at=excluded.updated_at
-        """, (symbol, chat_id, side, take_profit, now, now))
+        """, (symbol, chat_id, side, take_profit, mode, now, now))
         conn.commit()
 
 def update_tp_monitor(symbol: str, order_id: int | None, entry_price: float | None = None,
@@ -217,6 +220,11 @@ def update_tp_monitor(symbol: str, order_id: int | None, entry_price: float | No
             UPDATE tp_monitors SET order_id=?, entry_price=?, pending_client_id=?, order_filled_qty=0,
                 updated_at=? WHERE symbol=?
         """, (order_id, entry_price, pending_client_id, now, symbol))
+
+
+def update_tp_percentage(symbol: str, take_profit: float):
+    with get_connection() as conn:
+        conn.execute("UPDATE tp_monitors SET take_profit=? WHERE symbol=?", (take_profit, symbol))
 
 def record_tp_fill(symbol: str, order_id: int, executed_qty: float):
     """Acumula ejecuciones del TP sin contar dos veces la misma cantidad."""
@@ -258,7 +266,8 @@ def save_protection(symbol: str, chat_id: int, direction: str, risk_pct: float, 
                     dist_pct: float, num_recompras: int, entry_price: float, entry_qty: float,
                     total_qty: float, avg_price: float, trigger_price: float,
                     entry_order_ids: list, recompra_order_ids: list, protection_order_id: int | None = None,
-                    working_type: str | None = None, tp_filled_at_start: float = 0):
+                    working_type: str | None = None, tp_filled_at_start: float = 0,
+                    clean_tp_enabled: bool = False):
     """Crea o actualiza una protección activa para un símbolo."""
     now = datetime.now(timezone.utc).isoformat()
     entry_json = json.dumps(entry_order_ids)
@@ -270,8 +279,8 @@ def save_protection(symbol: str, chat_id: int, direction: str, risk_pct: float, 
                 symbol, chat_id, direction, risk_pct, risk_usd, dist_pct, num_recompras,
                 entry_price, entry_qty, total_qty, avg_price, trigger_price,
                 entry_order_ids, recompra_order_ids, protection_order_id, working_type,
-                tp_filled_at_start, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
+                tp_filled_at_start, clean_tp_enabled, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?)
             ON CONFLICT(symbol) DO UPDATE SET
                 chat_id=excluded.chat_id,
                 direction=excluded.direction,
@@ -289,17 +298,20 @@ def save_protection(symbol: str, chat_id: int, direction: str, risk_pct: float, 
                 protection_order_id=excluded.protection_order_id,
                 working_type=excluded.working_type,
                 tp_filled_at_start=excluded.tp_filled_at_start,
+                clean_tp_enabled=excluded.clean_tp_enabled,
                 rearm_pending=0,
                 pending_order=NULL,
                 status='ACTIVE',
                 updated_at=excluded.updated_at
         """, (symbol, chat_id, direction, risk_pct, risk_usd, dist_pct, num_recompras,
               entry_price, entry_qty, total_qty, avg_price, trigger_price,
-              entry_json, recompra_json, protection_order_id, working_type, tp_filled_at_start, now, now))
+              entry_json, recompra_json, protection_order_id, working_type, tp_filled_at_start,
+              int(clean_tp_enabled), now, now))
         conn.commit()
 
 def update_protection_orders(symbol: str, protection_order_id=_UNSET, recompra_order_ids=_UNSET,
-                             rearm_pending=_UNSET, working_type=_UNSET, pending_order=_UNSET):
+                             rearm_pending=_UNSET, working_type=_UNSET, pending_order=_UNSET,
+                             clean_tp_enabled=_UNSET):
     """Guarda el progreso del reemplazo de las órdenes de protección."""
     fields = {
         "protection_order_id": protection_order_id,
@@ -307,6 +319,7 @@ def update_protection_orders(symbol: str, protection_order_id=_UNSET, recompra_o
         "rearm_pending": rearm_pending,
         "working_type": working_type,
         "pending_order": pending_order,
+        "clean_tp_enabled": clean_tp_enabled,
     }
     changes = {key: value for key, value in fields.items() if value is not _UNSET}
     changes["updated_at"] = datetime.now(timezone.utc).isoformat()

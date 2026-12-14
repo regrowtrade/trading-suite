@@ -171,11 +171,12 @@ def _sync_create_sl_market_order(symbol: str, side: str, pos_side: str, stop_pri
         "side": side,
         "positionSide": pos_side,
         "type": "STOP_MARKET",
-        "stopPrice": formatted_stop,
+        "algoType": "CONDITIONAL",
+        "triggerPrice": formatted_stop,
         "closePosition": "true",
     }
 
-    return binance_client.futures_create_order(**params)
+    return binance_client.futures_create_algo_order(**params)
 
 def _sync_create_stop_market_qty_order(symbol: str, side: str, pos_side: str, stop_price: float, qty: float,
                                       working_type: str = "MARK_PRICE", client_id: str | None = None):

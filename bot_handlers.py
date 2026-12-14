@@ -1,6 +1,6 @@
 import asyncio
 import math
-from decimal import Decimal
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     CommandHandler,
@@ -15,7 +15,7 @@ from config import ALLOWED_CHAT_ID, logger
 from strategy import (
     distancia_pct,
     calcular_ordenes,
-    calcular_sl,
+    calcular_sl_conservador,
     validate_notional,
     round_quantity,
     round_price,
@@ -108,8 +108,12 @@ async def monitorear_async(
 
     logger.info(f"Iniciando bucle de monitoreo para {symbol} (SL: {sl_str})")
 
+    first_pass = True
     while not SHUTTING_DOWN:
-        await asyncio.sleep(5)  # Intervalo ágil y optimizado
+        if first_pass:
+            first_pass = False
+        else:
+            await asyncio.sleep(1)
         if SHUTTING_DOWN:
             break
 
@@ -169,8 +173,8 @@ async def monitorear_async(
                     logger.warning(f"Stop Loss nativo ejecutado en Binance para {symbol}")
                     
                     # Cancelar órdenes pendientes de la grilla
-                    pendientes_oids = [order_ids[i] for i in range(len(order_ids)) if i not in filled]
-                    for oid in pendientes_oids:
+                    # Una orden parcialmente ejecutada también puede seguir abierta.
+                    for oid in order_ids:
                         await async_cancel_order(symbol, oid)
                     if tp_order_id:
                         await async_cancel_order(symbol, tp_order_id)
@@ -215,8 +219,7 @@ async def monitorear_async(
                     )
 
                     # Cancelar órdenes pendientes de la grilla
-                    pendientes_oids = [order_ids[i] for i in range(len(order_ids)) if i not in filled]
-                    for oid in pendientes_oids:
+                    for oid in order_ids:
                         await async_cancel_order(symbol, oid)
 
                     # Cancelar el Stop Loss nativo en Binance
@@ -261,8 +264,8 @@ async def monitorear_async(
             except Exception as e:
                 sl_error_count += 1
                 logger.critical(f"Error al colocar Stop Loss nativo en Binance ({symbol}, intento #{sl_error_count}): {e}")
-                # Notificar en el primer fallo y luego espaciar cada ~1 minuto (12 ciclos de 5s) para no spamear
-                if sl_error_count == 1 or sl_error_count % 12 == 0:
+                # Notificar en el primer fallo y luego aproximadamente cada minuto.
+                if sl_error_count == 1 or sl_error_count % 60 == 0:
                     await safe_send(
                         bot,
                         chat_id,
@@ -339,7 +342,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "   - Al activarse, tu pérdida queda congelada y gestionas el desmonte con `/cobertura`.\n\n"
         "2. **Desmonte de Cobertura (`/cobertura`)**:\n"
         "   - Selecciona si deseas cerrar la posición SHORT o LONG.\n"
-        "   - Define el porcentaje inicial (5% o 10%).\n"
+        "   - Define el porcentaje inicial (5%, 10%, 25%, 50% o 100%).\n"
         "   - Ingresa el precio de inicio y la pérdida máxima en USD.\n\n"
         "3. **Take Profit Automático (`/tp`)**:\n"
         "   - Indica el símbolo y el porcentaje de TP.\n"
@@ -613,7 +616,9 @@ async def recibir_lado(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data['lado'] = lado
 
     keyboard = [
-        [InlineKeyboardButton("5 %", callback_data="5"), InlineKeyboardButton("10 %", callback_data="10")]
+        [InlineKeyboardButton("5 %", callback_data="5"), InlineKeyboardButton("10 %", callback_data="10")],
+        [InlineKeyboardButton("25 %", callback_data="25"), InlineKeyboardButton("50 %", callback_data="50"),
+         InlineKeyboardButton("100 %", callback_data="100")]
     ]
     await query.edit_message_text(
         f"Seleccionaste cerrar **{lado.upper()}**.\nPorcentaje de monedas a cerrar:",
@@ -626,6 +631,9 @@ async def recibir_pct(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await auth_filter(update): return ConversationHandler.END
     query = update.callback_query
     await query.answer()
+    if query.data not in {"5", "10", "25", "50", "100"}:
+        await query.edit_message_text("⚠️ Porcentaje inválido. Inicia /cobertura nuevamente.")
+        return ConversationHandler.END
     pct = float(query.data)
     context.user_data['pct'] = pct
 
@@ -683,28 +691,44 @@ async def recibir_perdida_max(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         direction = "down" if lado == "short" else "up"
         total_qty = pos_short["cantidad"] if lado == "short" else pos_long["cantidad"]
-        init_qty = total_qty * (pct / 100)
-        orders = calcular_ordenes(precio_inicio, init_qty, new_dist, direction)
-        total_cerrar = sum(o["cantidad"] for o in orders)
+        init_qty = float(Decimal(str(total_qty)) * Decimal(str(pct)) / Decimal("100"))
+        orders = calcular_ordenes(precio_inicio, init_qty, new_dist, direction, total_qty)
 
         # Validación del filtro MIN_NOTIONAL de Binance
         filters_sym = binance_cache.get_filters(symbol)
-        min_notional = filters_sym.get("minNotional", Decimal("5.0")) if filters_sym else Decimal("5.0")
+        if not filters_sym:
+            await update.message.reply_text("⚠️ No se pudieron consultar los filtros de Binance. Operación cancelada.")
+            return ConversationHandler.END
+        min_notional = filters_sym.get("minNotional", Decimal("5.0"))
         for idx, o in enumerate(orders):
             qty = Decimal(round_quantity(o["cantidad"], filters_sym["stepSize"]))
             price = Decimal(round_price(o["precio"], filters_sym["tickSize"]))
             if qty < filters_sym["minQty"] or price <= 0 or not validate_notional(qty, price, min_notional):
                 await update.message.reply_text(
-                    f"⚠️ La orden #{idx+1} tiene un valor inferior al mínimo de Binance ({min_notional} USDT). "
-                    f"Aumenta el porcentaje de cierre o el balance de cobertura.",
+                    f"⚠️ La orden #{idx+1} no cumple los límites de cantidad, precio o valor mínimo "
+                    f"de Binance ({min_notional} USDT). Cancela con /cancel e intenta con otro porcentaje.",
                     parse_mode="Markdown"
                 )
                 return PERDIDA_MAX
+            o["cantidad"] = float(qty)
+            o["precio"] = float(price)
 
-        precio_promedio_cierre = sum(o["precio"] * o["cantidad"] for o in orders) / total_cerrar
-        sl_price = calcular_sl(pos_long["cantidad"], pos_short["cantidad"], total_cerrar, precio_promedio_cierre, perdida_max_usd, direction)
+        total_cerrar = sum(o["cantidad"] for o in orders)
+        sl_price = calcular_sl_conservador(
+            pos_long["cantidad"], pos_short["cantidad"], orders, perdida_max_usd, direction
+        )
         if sl_price is None or not math.isfinite(sl_price):
             await update.message.reply_text("⚠️ No se pudo calcular un Stop Loss válido. Operación cancelada.")
+            return ConversationHandler.END
+        tick = filters_sym["tickSize"]
+        rounding = ROUND_CEILING if direction == "down" else ROUND_FLOOR
+        sl_price = float((Decimal(str(sl_price)) / tick).to_integral_value(rounding=rounding) * tick)
+        if sl_price <= 0 or (direction == "down" and sl_price >= orders[0]["precio"]) or (
+                direction == "up" and sl_price <= orders[0]["precio"]):
+            await update.message.reply_text(
+                "⚠️ El Stop Loss calculado no es válido respecto al precio inicial y al tick de Binance. "
+                "Operación cancelada."
+            )
             return ConversationHandler.END
 
         context.user_data['orders'] = orders
@@ -713,9 +737,10 @@ async def recibir_perdida_max(update: Update, context: ContextTypes.DEFAULT_TYPE
 
         resumen = f"📝 **RESUMEN DE OPERACIÓN** [{symbol}]\n\n"
         resumen += f"• Posición a cerrar: `{lado.upper()}`\n"
-        resumen += f"• Total a cerrar: `{total_cerrar:.4f}` ({pct*8:.1f}% de la posición)\n"
+        resumen += f"• Cierre inicial: `{pct:g}%` de la posición\n"
+        resumen += f"• Total en grilla: `{total_cerrar:.4f}` ({total_cerrar / total_qty * 100:.2f}% de la posición)\n"
         resumen += f"• Stop Loss Nativo: `{f'{sl_price:.6f}' if sl_price else 'N/A'}`\n"
-        resumen += f"  *(Se colocará en Binance automáticamente apenas toque la 1ra orden)*\n\n"
+        resumen += "  *(Se intentará colocar tras la primera ejecución; el riesgo no está garantizado.)*\n\n"
         resumen += "**Órdenes Límite (Grilla):**\n"
         for i, o in enumerate(orders):
             resumen += f"  - Ord {i+1}: `{o['cantidad']:.4f}` @ `{o['precio']:.6f}`\n"
@@ -764,7 +789,18 @@ async def confirmar_ejecucion(update: Update, context: ContextTypes.DEFAULT_TYPE
         return ConversationHandler.END
 
     order_ids = []
+    sl_order_id = None
     try:
+        current_long, current_short = await async_get_positions(symbol)
+        original_long = context.user_data["pos_long"]["cantidad"]
+        original_short = context.user_data["pos_short"]["cantidad"]
+        if (not current_long or not current_short
+                or Decimal(str(current_long["cantidad"])) != Decimal(str(original_long))
+                or Decimal(str(current_short["cantidad"])) != Decimal(str(original_short))):
+            await safe_send(context.bot, query.message.chat_id,
+                            "⚠️ Las posiciones cambiaron desde el cálculo. No se colocaron órdenes; "
+                            "inicia /cobertura nuevamente.")
+            return ConversationHandler.END
         save_hedge(symbol=symbol, chat_id=query.message.chat_id, lado=lado,
                    direction=direction, new_dist=new_dist, sl_price=sl_price,
                    tp_side=tp_side, tp_pos_side=tp_pos_side, order_ids=[])
@@ -773,18 +809,33 @@ async def confirmar_ejecucion(update: Update, context: ContextTypes.DEFAULT_TYPE
             order_ids.append(res["orderId"])
             update_grid_orders(symbol, order_ids)
 
+            # Una orden LIMIT puede ejecutarse antes de devolver la respuesta.
+            # Consultar también las anteriores, que pudieron llenarse mientras se
+            # colocaba el siguiente nivel, y no esperar al monitor para armar el SL.
+            if sl_order_id is None:
+                for oid in order_ids:
+                    state = await async_get_order(symbol, oid)
+                    if float(state.get("executedQty", 0)) > 0:
+                        sl_side = "SELL" if direction == "down" else "BUY"
+                        sl_pos_side = "LONG" if direction == "down" else "SHORT"
+                        sl_res = await async_create_sl_market_order(symbol, sl_side, sl_pos_side, sl_price)
+                        sl_order_id = sl_res["algoId"]
+                        update_hedge_orders(symbol, sl_order_id=sl_order_id)
+                        break
+
         # Iniciar tarea asíncrona de monitoreo
         task = asyncio.create_task(
             monitorear_async(
                 context, symbol, order_ids, new_dist,
-                sl_price, direction, tp_side, tp_pos_side, query.message.chat_id
+                sl_price, direction, tp_side, tp_pos_side, query.message.chat_id,
+                initial_sl_id=sl_order_id
             )
         )
         MONITORING_TASKS[symbol] = {
             "task": task,
             "orders": order_ids,
             "tp_order_id": None,
-            "sl_order_id": None,
+            "sl_order_id": sl_order_id,
             "chat_id": query.message.chat_id,
             "lado": lado
         }
@@ -793,7 +844,7 @@ async def confirmar_ejecucion(update: Update, context: ContextTypes.DEFAULT_TYPE
             context.bot,
             query.message.chat_id,
             f"✅ **Órdenes colocadas y monitoreo activo.**\n"
-            f"El Stop Loss nativo quedará armado en Binance en cuanto se toque la primera orden.\n"
+            f"SL: {'armado en Binance' if sl_order_id else 'pendiente de la primera ejecución'}.\n"
             f"Para ver el estado usa `/status` o para detener `/abortar {symbol}`",
             parse_mode="Markdown"
         )
@@ -805,10 +856,10 @@ async def confirmar_ejecucion(update: Update, context: ContextTypes.DEFAULT_TYPE
         if order_ids and symbol not in MONITORING_TASKS:
             task = asyncio.create_task(monitorear_async(
                 context, symbol, order_ids, new_dist, sl_price, direction,
-                tp_side, tp_pos_side, query.message.chat_id))
+                tp_side, tp_pos_side, query.message.chat_id, initial_sl_id=sl_order_id))
             MONITORING_TASKS[symbol] = {
                 "task": task, "orders": order_ids, "tp_order_id": None,
-                "sl_order_id": None, "chat_id": query.message.chat_id, "lado": lado,
+                "sl_order_id": sl_order_id, "chat_id": query.message.chat_id, "lado": lado,
             }
         await safe_send(context.bot, query.message.chat_id,
                         f"❌ Error creando la grilla: {e}. Revisa Binance: "

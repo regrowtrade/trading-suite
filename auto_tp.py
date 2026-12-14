@@ -9,6 +9,7 @@ import asyncio
 import math
 from uuid import uuid4
 
+from binance.exceptions import BinanceAPIException
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     CommandHandler,
@@ -38,6 +39,7 @@ from database import (
     get_tp_monitor,
     get_active_tp_monitors,
     record_tp_fill,
+    update_protection_orders,
 )
 from bot_handlers import auth_filter, safe_send
 
@@ -48,6 +50,10 @@ TP_SYMBOL, TP_PCT, TP_CONFIRM = range(3)
 TP_TASKS = {}
 
 _ENTRY_EPS = 1e-9
+
+
+class CleanTpRejected(Exception):
+    """Binance rechazó definitivamente la colocación del TP automático."""
 
 
 def normalize_symbol(raw: str) -> str:
@@ -120,7 +126,12 @@ async def _sync_tp(symbol: str, tp: dict):
     tp_side = "SELL" if side == "LONG" else "BUY"
     client_id = uuid4().hex
     update_tp_monitor(symbol, None, cur_entry, pending_client_id=client_id)
-    order = await async_create_limit_order(symbol, tp_side, qty, tp_price, side, client_id=client_id)
+    try:
+        order = await async_create_limit_order(symbol, tp_side, qty, tp_price, side, client_id=client_id)
+    except BinanceAPIException as exc:
+        if tp.get("mode") == "clean" and exc.code == -2022:
+            raise CleanTpRejected(str(exc)) from exc
+        raise
     update_tp_monitor(symbol, order_id=order["orderId"], entry_price=cur_entry)
     return f"🎯 TP de {symbol}: `{qty:.12g}` a `{float(order.get('price') or tp_price):.12g}` ({take_profit}%)."
 
@@ -264,15 +275,13 @@ async def confirmar_tp(update: Update, context: ContextTypes.DEFAULT_TYPE):
     side = context.user_data['tp_side']
     chat_id = query.message.chat_id
 
-    existing = get_tp_monitor(symbol)
-    if symbol in TP_TASKS or (existing and existing["status"] == "ACTIVE"):
-        await query.edit_message_text(f"⚠️ Ya existe un monitoreo TP activo para {symbol}.")
-        return ConversationHandler.END
-
-    await query.edit_message_text("⏳ Iniciando monitoreo de Take Profit...")
-
-    save_tp_monitor(symbol=symbol, chat_id=chat_id, take_profit=pct, side=side)
-    restore_tp_monitor(context, {"symbol": symbol, "chat_id": chat_id})
+    async with position_order_locks[symbol]:
+        existing = get_tp_monitor(symbol)
+        if symbol in TP_TASKS or (existing and existing["status"] == "ACTIVE"):
+            await query.edit_message_text(f"⚠️ Ya existe un monitoreo TP activo para {symbol}.")
+            return ConversationHandler.END
+        save_tp_monitor(symbol=symbol, chat_id=chat_id, take_profit=pct, side=side)
+        restore_tp_monitor(context, {"symbol": symbol, "chat_id": chat_id})
 
     await safe_send(
         context.bot, chat_id,
@@ -303,6 +312,7 @@ async def tpstatus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         report += (
             f"🔹 **{symbol}**\n"
             f"• Lado: `{tp['side']}`\n"
+            f"• Tipo: `{'automático 1:1.5' if tp.get('mode') == 'clean' else 'manual'}`\n"
             f"• TP: `{tp['take_profit']}%`\n"
             f"• Entrada: `{entry_str}`\n"
             f"• Orden: {order_str}\n"
@@ -323,6 +333,8 @@ async def tpcancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     async with position_order_locks[symbol]:
         tp = get_tp_monitor(symbol)
         try:
+            if tp and tp.get("mode") == "clean":
+                update_protection_orders(symbol, clean_tp_enabled=0)
             if tp and tp["pending_client_id"]:
                 await read_tp_fill(symbol, tp)
                 tp = get_tp_monitor(symbol)
@@ -335,10 +347,11 @@ async def tpcancel_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if task:
             task.cancel()
         mark_tp_status(symbol, "STOPPED")
-        canceled = await async_cancel_all_open_orders(symbol)
+        canceled = True if tp and tp.get("mode") == "clean" else await async_cancel_all_open_orders(symbol)
     await update.message.reply_text(
         f"🛑 Monitoreo TP detenido para `{symbol}`. "
-        + ("Órdenes pendientes canceladas." if canceled else "No se confirmó la cancelación de las demás órdenes."),
+        + ("La protección y las recompras se mantienen." if tp and tp.get("mode") == "clean"
+           else "Órdenes pendientes canceladas." if canceled else "No se confirmó la cancelación de las demás órdenes."),
         parse_mode="Markdown",
     )
 

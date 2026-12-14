@@ -116,7 +116,8 @@ async def post_init(application: Application):
     else:
         logger.info(f"Reactivando {len(active_tps)} monitores TP desde SQLite...")
         for tp in active_tps:
-            restore_tp_monitor(application, tp)
+            if tp.get("mode") != "clean":
+                restore_tp_monitor(application, tp)
 
     logger.info("Verificando protecciones activas en SQLite...")
     active_prots = get_active_protections()

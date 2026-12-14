@@ -60,8 +60,11 @@ from database import (
     get_tp_monitor,
     get_setting,
     set_setting,
+    save_tp_monitor,
+    update_tp_percentage,
+    mark_tp_status,
 )
-from auto_tp import read_tp_fill
+from auto_tp import read_tp_fill, _sync_tp, _cancel_tp_order, CleanTpRejected
 from bot_handlers import auth_filter, safe_send
 
 # Estados de conversación de /proteger
@@ -321,6 +324,7 @@ async def _place_protection_orders(symbol, direction, entry_price, entry_qty, ri
         entry_order_ids=entry_order_ids, recompra_order_ids=recompra_ids,
         protection_order_id=protection_order_id, working_type=working_type,
         tp_filled_at_start=tp_filled_at_start,
+        clean_tp_enabled=not rearm,
     )
 
     return {
@@ -346,6 +350,52 @@ async def _tp_filled_quantity(symbol):
         await read_tp_fill(symbol, tp)
         tp = get_tp_monitor(symbol)
     return tp["filled_qty"]
+
+
+async def _stop_clean_tp(symbol, status):
+    """Retira únicamente el TP automático; nunca modifica un TP manual."""
+    tp = get_tp_monitor(symbol)
+    if not tp or tp.get("mode") != "clean" or tp["status"] != "ACTIVE":
+        return False
+    order = await read_tp_fill(symbol, tp)
+    if order and order.get("status") not in FINAL_ORDER_STATUSES:
+        await _cancel_tp_order(symbol, order["orderId"])
+    elif tp["order_id"] is not None and not order:
+        raise RuntimeError(f"No se pudo confirmar el estado del TP automático de {symbol}.")
+    mark_tp_status(symbol, status)
+    return True
+
+
+async def _sync_clean_tp(p, pos):
+    symbol, direction = p["symbol"], p["direction"]
+    tp = get_tp_monitor(symbol)
+    if tp and tp["status"] == "ACTIVE" and tp.get("mode") != "clean":
+        return None
+    entry = pos["precio_entrada"]
+    trigger = p["trigger_price"]
+    risk = entry - trigger if direction == "LONG" else trigger - entry
+    if entry <= 0 or risk <= 0:
+        raise ValueError(f"Cobertura no válida para calcular el TP automático de {symbol}.")
+    target = entry + 1.5 * risk if direction == "LONG" else entry - 1.5 * risk
+    if target <= 0:
+        raise ValueError(f"El TP automático calculado para {symbol} no es positivo.")
+    pct = 150 * risk / entry
+    if not tp or tp["status"] != "ACTIVE":
+        save_tp_monitor(symbol, p["chat_id"], pct, direction, mode="clean")
+    else:
+        update_tp_percentage(symbol, pct)
+    try:
+        message = await _sync_tp(symbol, get_tp_monitor(symbol))
+    except CleanTpRejected as exc:
+        # Solo un rechazo definitivo de la colocación; nunca cancelar órdenes ajenas.
+        update_protection_orders(symbol, clean_tp_enabled=0)
+        mark_tp_status(symbol, "REJECTED")
+        logger.warning("[TP] Binance rechazó el TP automático de %s: %s", symbol, exc)
+        return (f"⚠️ Binance rechazó el TP automático de {symbol} (error -2022). "
+                "No se colocó este TP y se detuvieron los reintentos. "
+                "Revisa en Binance la posición y las órdenes de cierre existentes; "
+                "la cobertura y las recompras no se modificaron.")
+    return f"{message}\n• Automático 1:1.5 respecto a cobertura `{trigger:.12g}`." if message else None
 
 
 async def _cancel_protection_stop(symbol, algo_id, working_type=None):
@@ -466,18 +516,32 @@ async def _sync_protection(p, reported):
     long, short = await async_get_positions(symbol)
     pos, opposite = (long, short) if direction == "LONG" else (short, long)
     if opposite:
+        await _stop_clean_tp(symbol, "HEDGE_ACTIVATED")
         await _recover_protection_order(p)
         for oid in p["recompra_order_ids"]:
             await async_cancel_tracked_order(symbol, oid)
         mark_protection_status(symbol, "TRIGGERED")
         return [f"🚨 Cobertura ejecutada en {symbol}. Usa `/cobertura` para gestionar el desmonte."], True
     if not pos:
+        tp = get_tp_monitor(symbol)
+        if tp and tp.get("mode") == "clean" and tp["status"] == "ACTIVE":
+            order = await read_tp_fill(symbol, tp)
+            if order and float(order["executedQty"]) > 0:
+                for oid in p["entry_order_ids"]:
+                    await async_cancel_tracked_order(symbol, oid)
+                long, short = await async_get_positions(symbol)
+                if long or short:
+                    return [], False
+                await _stop_clean_tp(symbol, "CLOSED")
         if await _entry_state(symbol, p["entry_order_ids"]) == "active":
             return [], False
+        await _stop_clean_tp(symbol, "CLOSED")
         await _remove_protection_orders(p)
         mark_protection_status(symbol, "CLOSED")
         return [f"✅ Sin posición en {symbol}. Protección y recompras retiradas."], True
     if p["rearm_pending"]:
+        if not p.get("clean_tp_enabled"):
+            await _stop_clean_tp(symbol, "REBUY")
         message = await _rearm_protection(p)
         if message:
             reported.clear()
@@ -495,6 +559,19 @@ async def _sync_protection(p, reported):
                 messages.append(f"📥 Recompra ejecutada en {symbol}: `{order['executedQty']}` a `{order.get('avgPrice') or order['price']}`.")
             else:
                 messages.append(f"⚠️ Recompra cancelada externamente en {symbol}. Revisa el tamaño de la cobertura.")
+
+    if filled > 0:
+        if p.get("clean_tp_enabled"):
+            update_protection_orders(symbol, clean_tp_enabled=0)
+            p["clean_tp_enabled"] = 0
+        if await _stop_clean_tp(symbol, "REBUY"):
+            messages.append(f"ℹ️ Recompra ejecutada en {symbol}: TP automático retirado. Usa `/tp` para elegir la distancia.")
+    elif not p.get("clean_tp_enabled"):
+        await _stop_clean_tp(symbol, "REBUY")
+    elif p.get("protection_order_id") is not None:
+        message = await _sync_clean_tp(p, pos)
+        if message:
+            messages.append(message)
 
     # Una recompra puede haberse ejecutado y descargado entre dos lecturas de posición.
     # Su cantidad ejecutada permite detectar la descarga aunque vuelva al tamaño inicial.
@@ -856,6 +933,7 @@ async def protegercancelar_command(update: Update, context: ContextTypes.DEFAULT
     symbol = normalize_symbol(context.args[0])
 
     async with position_order_locks[symbol]:
+        await _stop_clean_tp(symbol, "STOPPED")
         task = PROTECTION_TASKS.pop(symbol, None)
         if task:
             task.cancel()
